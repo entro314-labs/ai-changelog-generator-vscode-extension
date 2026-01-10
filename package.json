@@ -1,0 +1,283 @@
+{
+  "name": "ai-changelog-generator-extension",
+  "displayName": "AI Changelog Generator",
+  "description": "AI-powered changelog generator and commit assistant",
+  "version": "0.4.0",
+  "publisher": "entro314labs",
+  "icon": "icon.png",
+  "engines": {
+    "vscode": "^1.108.0",
+    "node": ">=22.21.1"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "ai-changelog-sidebar",
+          "title": "AI Changelog",
+          "icon": "resources/icon.png"
+        }
+      ]
+    },
+    "views": {
+      "ai-changelog-sidebar": [
+        {
+          "id": "ai-changelog-settings-view",
+          "name": "⚙️ Settings",
+          "type": "webview"
+        },
+        {
+          "id": "ai-changelog-commit-view",
+          "name": "Commit Assistant",
+          "type": "webview"
+        },
+        {
+          "id": "ai-changelog-release-view",
+          "name": "Release Manager",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "ai-changelog.setup",
+        "title": "AI Changelog: Setup Wizard",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "ai-changelog.generateCommit",
+        "title": "AI Changelog: Generate Commit Message",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "ai-changelog.generateRelease",
+        "title": "AI Changelog: Generate Release",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "ai-changelog.configure",
+        "title": "AI Changelog: Configure AI Provider",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "ai-changelog.detectEnv",
+        "title": "AI Changelog: Detect Environment Variables"
+      },
+      {
+        "command": "ai-changelog.testConnection",
+        "title": "AI Changelog: Test Connection",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "ai-changelog.showStatus",
+        "title": "AI Changelog: Show Status",
+        "icon": "$(info)"
+      },
+      {
+        "command": "ai-changelog.showLogs",
+        "title": "AI Changelog: Show Logs",
+        "icon": "$(output)"
+      }
+    ],
+    "configuration": {
+      "title": "AI Changelog Generator",
+      "properties": {
+        "aiChangelog.provider": {
+          "type": "string",
+          "enum": [
+            "openai",
+            "anthropic",
+            "azure",
+            "google",
+            "bedrock",
+            "ollama",
+            "lmstudio"
+          ],
+          "default": "openai",
+          "description": "AI Provider to use for generation"
+        },
+        "aiChangelog.model": {
+          "type": "string",
+          "default": "gpt-4-turbo",
+          "description": "Model ID to use (overrides provider default)"
+        },
+        "aiChangelog.temperature": {
+          "type": "number",
+          "default": 0.3,
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Temperature for AI generation (0.0-1.0)"
+        },
+        "aiChangelog.storageMode": {
+          "type": "string",
+          "enum": [
+            "secrets",
+            "env",
+            "settings"
+          ],
+          "default": "secrets",
+          "description": "Where to store API keys: 'secrets' (secure storage), 'env' (.env file), or 'settings' (settings.json - not recommended)",
+          "enumDescriptions": [
+            "VS Code Secure Secret Storage (recommended)",
+            "Environment file (.env.local in workspace)",
+            "VS Code settings.json (not secure, not recommended)"
+          ]
+        },
+        "aiChangelog.envFilePath": {
+          "type": "string",
+          "default": ".env.local",
+          "description": "Path to .env file (relative to workspace root)"
+        },
+        "aiChangelog.autoDetectEnv": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically detect and offer to use API keys from .env files"
+        },
+        "aiChangelog.setupCompleted": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether initial setup has been completed"
+        },
+        "aiChangelog.analysisMode": {
+          "type": "string",
+          "enum": [
+            "standard",
+            "detailed",
+            "enterprise"
+          ],
+          "default": "standard",
+          "description": "Analysis depth: standard, detailed, or enterprise"
+        },
+        "aiChangelog.outputFormat": {
+          "type": "string",
+          "enum": [
+            "markdown",
+            "json"
+          ],
+          "default": "markdown",
+          "description": "Output format for changelogs"
+        },
+        "aiChangelog.includeAttribution": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include AI provider attribution in generated content"
+        },
+        "aiChangelog.ollamaHost": {
+          "type": "string",
+          "default": "http://localhost:11434",
+          "description": "Ollama API host URL"
+        },
+        "aiChangelog.ollamaModel": {
+          "type": "string",
+          "default": "llama3",
+          "description": "Ollama model name"
+        },
+        "aiChangelog.azureEndpoint": {
+          "type": "string",
+          "description": "Azure OpenAI endpoint URL"
+        },
+        "aiChangelog.azureDeploymentName": {
+          "type": "string",
+          "description": "Azure OpenAI deployment name"
+        },
+        "aiChangelog.azureApiVersion": {
+          "type": "string",
+          "default": "2024-02-15-preview",
+          "description": "Azure OpenAI API version"
+        },
+        "aiChangelog.vertexProjectId": {
+          "type": "string",
+          "description": "Google Vertex AI project ID"
+        },
+        "aiChangelog.vertexLocation": {
+          "type": "string",
+          "default": "us-central1",
+          "description": "Google Vertex AI location"
+        },
+        "aiChangelog.lmStudioHost": {
+          "type": "string",
+          "default": "http://localhost:1234",
+          "description": "LM Studio API base URL"
+        },
+        "aiChangelog.openaiEndpoint": {
+          "type": "string",
+          "description": "Custom OpenAI API endpoint (optional, defaults to api.openai.com)"
+        },
+        "aiChangelog.conventionalCommits.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable conventional commits format for commit messages"
+        },
+        "aiChangelog.conventionalCommits.strictValidation": {
+          "type": "boolean",
+          "default": false,
+          "description": "Strict validation mode - reject invalid conventional commit messages"
+        },
+        "aiChangelog.conventionalCommits.scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Allowed commit scopes (empty = all scopes allowed). Example: ['api', 'ui', 'docs']"
+        },
+        "aiChangelog.conventionalCommits.requireScope": {
+          "type": "boolean",
+          "default": false,
+          "description": "Require scope in commit messages (type(scope): message)"
+        },
+        "aiChangelog.conventionalCommits.useBranchIntelligence": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use branch name analysis to suggest commit type and detect ticket references"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "pnpm run package",
+    "compile": "pnpm run check-types && node esbuild.js",
+    "watch": "npm-run-all -p watch:*",
+    "watch:esbuild": "node esbuild.js --watch",
+    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "package": "pnpm run check-types && node esbuild.js --production",
+    "check-types": "tsc --noEmit",
+    "lint": "eslint src",
+    "pretest": "pnpm run compile",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/glob": "^9.0.0",
+    "@types/node": "25.0.5",
+    "@types/vscode": "^1.108.0",
+    "@typescript-eslint/eslint-plugin": "^8.52.0",
+    "@typescript-eslint/parser": "^8.52.0",
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "^3.7.1",
+    "esbuild": "^0.27.2",
+    "eslint": "^9.39.2",
+    "glob": "^13.0.0",
+    "npm-run-all": "^4.1.5",
+    "typescript": "^5.9.3"
+  },
+  "dependencies": {
+    "@entro314labs/ai-changelog-generator": "^3.8.6"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/entro314-labs/ai-changelog-generator-vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/entro314-labs/ai-changelog-generator-vscode/issues"
+  },
+  "homepage": "https://github.com/entro314-labs/ai-changelog-generator-vscode#readme",
+  "license": "MIT"
+}

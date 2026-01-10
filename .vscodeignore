@@ -1,0 +1,62 @@
+# VS Code Extension packaging ignore file
+
+# Parent directory files
+../**
+**/vitest.config.js
+
+# Build artifacts
+.vscode-test/**
+.vscode-test-web/**
+out/test/**
+
+# Development files
+.vscode/**
+.vscode-test/**
+src/**
+tsconfig.json
+setup.sh
+*.sh
+
+# Documentation (keep some, remove dev docs)
+DEVELOPMENT.md
+IMPLEMENTATION_SUMMARY.md
+MIGRATION_CHECKLIST.md
+
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Node - Keep dependencies but exclude dev dependencies
+node_modules/**/test/**
+node_modules/**/tests/**
+node_modules/**/*.md
+node_modules/**/.editorconfig
+node_modules/**/.eslintrc*
+node_modules/**/LICENSE
+node_modules/**/CHANGELOG*
+!node_modules/@entro314labs/**
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Testing
+**/*.test.ts
+**/*.test.js
+test/**
+coverage/**
+
+# Config files
+.eslintrc*
+.prettierrc*
+.editorconfig
+
+# Misc
+*.vsix
+.env
+.env.local
