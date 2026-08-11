@@ -1,7 +1,7 @@
 {
   "name": "ai-changelog-generator-extension",
   "displayName": "AI Changelog Generator",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "AI-powered changelog generator and commit assistant",
   "categories": [
     "Machine Learning",

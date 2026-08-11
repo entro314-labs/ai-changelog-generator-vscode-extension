@@ -1538,34 +1538,52 @@ export class OnboardingPanelProvider {
       }
     });
 
+    // Element builders. Every provider-supplied value (names, descriptions,
+    // credential metadata) is assigned as text, so nothing reaching this panel
+    // can be parsed as markup. Only the static class names below are markup.
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function buildCard(icon, title, description, badges) {
+      const card = el('div', 'card');
+      card.appendChild(el('div', 'card-icon', icon));
+
+      const content = el('div', 'card-content');
+      const titleNode = el('div', 'card-title', title);
+      for (const badge of badges || []) {
+        titleNode.appendChild(el('span', 'badge ' + badge.className, badge.label));
+      }
+      content.appendChild(titleNode);
+      content.appendChild(el('div', 'card-description', description));
+
+      card.appendChild(content);
+      return card;
+    }
+
     function renderCredentials() {
       const container = document.getElementById('credentialCards');
-      container.innerHTML = '';
+      container.replaceChildren();
 
       for (const cred of detectedCredentials) {
-        const card = document.createElement('div');
-        card.className = 'card';
-        card.onclick = () => useCredential(cred.id);
-
         const badges = [];
         if (cred.isRecommended) {
-          badges.push('<span class="badge recommended">Recommended</span>');
+          badges.push({ className: 'recommended', label: 'Recommended' });
         }
         if (cred.authType === 'oauth_token') {
-          badges.push('<span class="badge oauth">OAuth</span>');
+          badges.push({ className: 'oauth', label: 'OAuth' });
         }
 
-        card.innerHTML = \`
-          <div class="card-icon">\${getProviderIcon(cred.provider)}</div>
-          <div class="card-content">
-            <div class="card-title">
-              \${cred.providerDisplayName}
-              \${badges.join('')}
-            </div>
-            <div class="card-description">\${cred.description}</div>
-          </div>
-        \`;
-
+        const card = buildCard(
+          getProviderIcon(cred.provider),
+          cred.providerDisplayName,
+          cred.description,
+          badges
+        );
+        card.onclick = () => useCredential(cred.id);
         container.appendChild(card);
       }
 
@@ -1573,24 +1591,13 @@ export class OnboardingPanelProvider {
       if (localProviders.length > 0) {
         document.getElementById('localProviderSection').style.display = 'block';
         const localContainer = document.getElementById('localProviderCards');
-        localContainer.innerHTML = '';
+        localContainer.replaceChildren();
 
         for (const provider of localProviders) {
-          const card = document.createElement('div');
-          card.className = 'card';
+          const card = buildCard(provider.icon, provider.name, provider.description, [
+            { className: 'local', label: 'Local' },
+          ]);
           card.onclick = () => useLocalProvider(provider.id);
-
-          card.innerHTML = \`
-            <div class="card-icon">\${provider.icon}</div>
-            <div class="card-content">
-              <div class="card-title">
-                \${provider.name}
-                <span class="badge local">Local</span>
-              </div>
-              <div class="card-description">\${provider.description}</div>
-            </div>
-          \`;
-
           localContainer.appendChild(card);
         }
       }
@@ -1600,50 +1607,40 @@ export class OnboardingPanelProvider {
       const cloudContainer = document.getElementById('cloudProviders');
       const localContainer = document.getElementById('localProviderGrid');
 
-      cloudContainer.innerHTML = '';
-      localContainer.innerHTML = '';
+      cloudContainer.replaceChildren();
+      localContainer.replaceChildren();
 
       for (const p of cloud) {
-        const card = createProviderCard(p);
-        cloudContainer.appendChild(card);
+        cloudContainer.appendChild(createProviderCard(p));
       }
 
       for (const p of local) {
-        const card = createProviderCard(p);
-        localContainer.appendChild(card);
+        localContainer.appendChild(createProviderCard(p));
       }
     }
 
     function createProviderCard(provider) {
-      const card = document.createElement('div');
-      card.className = 'card';
+      const card = buildCard(provider.icon, provider.name, provider.description, []);
       card.onclick = () => selectProvider(provider);
-
-      card.innerHTML = \`
-        <div class="card-icon">\${provider.icon}</div>
-        <div class="card-content">
-          <div class="card-title">\${provider.name}</div>
-          <div class="card-description">\${provider.description}</div>
-        </div>
-      \`;
-
       return card;
     }
 
     function getProviderIcon(provider) {
+      // Literal characters rather than HTML entities: these are assigned via
+      // textContent, which does not decode entity references.
       const icons = {
-        'openai': '&#129302;',
-        'anthropic': '&#129504;',
-        'google': '&#10024;',
-        'azure': '&#9729;',
-        'github-copilot': '&#128025;',
-        'huggingface': '&#129303;',
-        'ollama': '&#129433;',
-        'lmstudio': '&#128187;',
-        'bedrock': '&#128640;',
-        'vertex': '&#128202;'
+        'openai': '🤖',
+        'anthropic': '🧠',
+        'google': '✨',
+        'azure': '☁',
+        'github-copilot': '🐙',
+        'huggingface': '🤗',
+        'ollama': '🦙',
+        'lmstudio': '💻',
+        'bedrock': '🚀',
+        'vertex': '📊'
       };
-      return icons[provider] || '&#129302;';
+      return icons[provider] || '🤖';
     }
 
     function useCredential(credentialId) {

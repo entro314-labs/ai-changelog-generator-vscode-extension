@@ -1778,129 +1778,173 @@ export class SettingsPanelProvider implements vscode.WebviewViewProvider {
       }
     }
 
-    function getProviderIcon(provider) {
+    // Icon class names are static and internal; returning the class rather than
+    // a markup string keeps every render path free of innerHTML.
+    function getProviderIconClass(provider) {
       const icons = {
-        'openai': '<span class="codicon codicon-robot"></span>',
-        'anthropic': '<span class="codicon codicon-brain"></span>',
-        'google': '<span class="codicon codicon-sparkle"></span>',
-        'azure': '<span class="codicon codicon-cloud"></span>',
-        'github-copilot': '<span class="codicon codicon-github"></span>',
-        'huggingface': '<span class="codicon codicon-hubot"></span>',
-        'ollama': '<span class="codicon codicon-server"></span>',
-        'lmstudio': '<span class="codicon codicon-desktop-download"></span>',
-        'bedrock': '<span class="codicon codicon-rocket"></span>',
-        'vertex': '<span class="codicon codicon-graph"></span>'
+        'openai': 'codicon-robot',
+        'anthropic': 'codicon-brain',
+        'google': 'codicon-sparkle',
+        'azure': 'codicon-cloud',
+        'github-copilot': 'codicon-github',
+        'huggingface': 'codicon-hubot',
+        'ollama': 'codicon-server',
+        'lmstudio': 'codicon-desktop-download',
+        'bedrock': 'codicon-rocket',
+        'vertex': 'codicon-graph'
       };
-      return icons[provider] || '<span class="codicon codicon-symbol-misc"></span>';
+      return icons[provider] || 'codicon-symbol-misc';
+    }
+
+    // Element builders. Provider names, descriptions, statuses and setting
+    // values are assigned as text or via property assignment, never parsed as
+    // markup. This matters for settings in particular: workspace settings are
+    // supplied by the repository being analysed, so a crafted value must not be
+    // able to escape an attribute.
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function buildCredentialItem(iconClass, name, source, badges, isActive, onClick) {
+      const item = el('div', 'credential-item' + (isActive ? ' active' : ''));
+      item.onclick = onClick;
+
+      const icon = el('div', 'credential-item-icon');
+      icon.appendChild(el('span', 'codicon ' + iconClass));
+      item.appendChild(icon);
+
+      const info = el('div', 'credential-item-info');
+      const nameNode = el('div', 'credential-item-name', name);
+      for (const badge of badges || []) {
+        nameNode.appendChild(el('span', 'badge ' + badge.className, badge.label));
+      }
+      info.appendChild(nameNode);
+      info.appendChild(el('div', 'credential-item-source', source));
+
+      item.appendChild(info);
+      return item;
+    }
+
+    function buildTextSetting(id, label, value, placeholder) {
+      const group = el('div', 'form-group');
+      const labelNode = el('label', null, label);
+      labelNode.htmlFor = id;
+      group.appendChild(labelNode);
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.id = id;
+      // Property assignment, not attribute interpolation: a value containing a
+      // quote cannot terminate the attribute and inject markup.
+      input.value = value ?? '';
+      if (placeholder) input.placeholder = placeholder;
+      group.appendChild(input);
+
+      return group;
     }
 
     function renderCredentials() {
       const container = document.getElementById('credentialList');
+      container.replaceChildren();
 
       if (credentials.length === 0) {
-        container.innerHTML = '<div class="empty-state">No credentials detected</div>';
+        container.appendChild(el('div', 'empty-state', 'No credentials detected'));
         return;
       }
 
-      container.innerHTML = '';
-
       for (const cred of credentials) {
-        const item = document.createElement('div');
-        item.className = 'credential-item' + (cred.isActive ? ' active' : '');
-        item.onclick = () => switchCredential(cred.id);
-
         const badges = [];
-        if (cred.isActive) badges.push('<span class="badge active">Active</span>');
-        if (cred.authType === 'oauth_token') badges.push('<span class="badge oauth">OAuth</span>');
+        if (cred.isActive) badges.push({ className: 'active', label: 'Active' });
+        if (cred.authType === 'oauth_token') badges.push({ className: 'oauth', label: 'OAuth' });
 
-        item.innerHTML = \`
-          <div class="credential-item-icon">\${getProviderIcon(cred.provider)}</div>
-          <div class="credential-item-info">
-            <div class="credential-item-name">
-              \${cred.providerDisplayName}
-              \${badges.join('')}
-            </div>
-            <div class="credential-item-source">\${cred.description}</div>
-          </div>
-        \`;
-
-        container.appendChild(item);
+        container.appendChild(
+          buildCredentialItem(
+            getProviderIconClass(cred.provider),
+            cred.providerDisplayName,
+            cred.description,
+            badges,
+            cred.isActive,
+            () => switchCredential(cred.id)
+          )
+        );
       }
     }
 
     function renderLocalProviders() {
       const container = document.getElementById('localProviderList');
+      container.replaceChildren();
 
       if (localProviders.length === 0) {
-        container.innerHTML = '';
         return;
       }
 
-      container.innerHTML = '<div class="divider"></div>';
+      container.appendChild(el('div', 'divider'));
 
       for (const provider of localProviders) {
-        const item = document.createElement('div');
-        item.className = 'credential-item' + (activeProvider?.id === provider.id ? ' active' : '');
-        item.onclick = () => useLocalProvider(provider.id);
+        const isActive = activeProvider?.id === provider.id;
+        const badges = [{ className: 'local', label: 'Local' }];
+        if (isActive) badges.push({ className: 'active', label: 'Active' });
 
-        item.innerHTML = \`
-          <div class="credential-item-icon">\${provider.icon}</div>
-          <div class="credential-item-info">
-            <div class="credential-item-name">
-              \${provider.name}
-              <span class="badge local">Local</span>
-              \${activeProvider?.id === provider.id ? '<span class="badge active">Active</span>' : ''}
-            </div>
-            <div class="credential-item-source">\${provider.status}</div>
-          </div>
-        \`;
-
-        container.appendChild(item);
+        container.appendChild(
+          buildCredentialItem(
+            getProviderIconClass(provider.id),
+            provider.name,
+            provider.status,
+            badges,
+            isActive,
+            () => useLocalProvider(provider.id)
+          )
+        );
       }
     }
 
     function renderProviderSpecificSettings() {
       const container = document.getElementById('providerSpecificSettings');
+      container.replaceChildren();
+
       if (!activeProvider) {
-        container.innerHTML = '';
         return;
       }
 
-      let html = '';
+      const settings = window.currentSettings || {};
 
       if (activeProvider.id === 'azure') {
-        const settings = window.currentSettings || {};
-        html = \`
-          <div class="form-group">
-            <label for="azureEndpointSetting">Azure Endpoint</label>
-            <input type="text" id="azureEndpointSetting" value="\${settings.azureEndpoint || ''}"
-                   placeholder="https://your-resource.openai.azure.com" />
-          </div>
-          <div class="form-group">
-            <label for="azureDeploymentSetting">Deployment Name</label>
-            <input type="text" id="azureDeploymentSetting" value="\${settings.azureDeploymentName || ''}"
-                   placeholder="gpt-4" />
-          </div>
-        \`;
+        container.appendChild(
+          buildTextSetting(
+            'azureEndpointSetting',
+            'Azure Endpoint',
+            settings.azureEndpoint,
+            'https://your-resource.openai.azure.com'
+          )
+        );
+        container.appendChild(
+          buildTextSetting(
+            'azureDeploymentSetting',
+            'Deployment Name',
+            settings.azureDeploymentName,
+            'gpt-5.6-terra'
+          )
+        );
       } else if (activeProvider.id === 'ollama') {
-        const settings = window.currentSettings || {};
-        html = \`
-          <div class="form-group">
-            <label for="ollamaHostSetting">Ollama Host</label>
-            <input type="text" id="ollamaHostSetting" value="\${settings.ollamaHost || 'http://localhost:11434'}" />
-          </div>
-        \`;
+        container.appendChild(
+          buildTextSetting(
+            'ollamaHostSetting',
+            'Ollama Host',
+            settings.ollamaHost || 'http://localhost:11434'
+          )
+        );
       } else if (activeProvider.id === 'lmstudio') {
-        const settings = window.currentSettings || {};
-        html = \`
-          <div class="form-group">
-            <label for="lmStudioHostSetting">LM Studio Host</label>
-            <input type="text" id="lmStudioHostSetting" value="\${settings.lmStudioHost || 'http://localhost:1234'}" />
-          </div>
-        \`;
+        container.appendChild(
+          buildTextSetting(
+            'lmStudioHostSetting',
+            'LM Studio Host',
+            settings.lmStudioHost || 'http://localhost:1234'
+          )
+        );
       }
-
-      container.innerHTML = html;
     }
 
     function updateModelDropdown() {
