@@ -1,12 +1,11 @@
 import * as vscode from 'vscode'
-import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager'
-import { EnvFileService } from '../services/EnvFileService'
+import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager.js'
 
 export interface SetupStatus {
   isComplete: boolean
   provider?: string
   storageMode?: string
-  hasApiKey: boolean
+  hasCredential: boolean
   errors: string[]
 }
 
@@ -15,10 +14,7 @@ export class StatusService {
   private static outputChannel: vscode.OutputChannel | null = null
 
   static initialize(context: vscode.ExtensionContext) {
-    this.statusBarItem = vscode.window.createStatusBarItem(
-      vscode.StatusBarAlignment.Right,
-      100
-    )
+    this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100)
     this.statusBarItem.command = 'ai-changelog.showStatus'
     context.subscriptions.push(this.statusBarItem)
 
@@ -30,73 +26,81 @@ export class StatusService {
     if (!this.statusBarItem) return
 
     const status = await this.getStatus(configManager)
+    const config = vscode.workspace.getConfiguration('aiChangelog')
+    const iconOnly = config.get<boolean>('statusBarIconOnly', false)
+
+    // Get provider icon from simple-icons mapping
+    const providerIcons: Record<string, string> = {
+      openai: '$(symbol-misc)',
+      anthropic: '$(symbol-namespace)',
+      google: '$(symbol-color)',
+      azure: '$(azure)',
+      'github-copilot': '$(github)',
+      ollama: '$(server)',
+      lmstudio: '$(desktop-download)',
+      huggingface: '$(hubot)',
+    }
+
+    const providerIcon = (status.provider && providerIcons[status.provider]) || '$(symbol-misc)'
+    const storageIcon =
+      status.storageMode === 'env'
+        ? '$(file)'
+        : status.storageMode === 'secrets'
+          ? '$(lock)'
+          : '$(gear)'
 
     if (!status.isComplete) {
-      this.statusBarItem.text = '$(warning) AI Changelog: Setup Required'
-      this.statusBarItem.tooltip = 'Click to run setup wizard'
-      this.statusBarItem.backgroundColor = new vscode.ThemeColor(
-        'statusBarItem.warningBackground'
-      )
-    } else if (!status.hasApiKey) {
-      this.statusBarItem.text = `$(error) AI Changelog: No API Key`
-      this.statusBarItem.tooltip = `Provider: ${status.provider}\nNo API key configured`
-      this.statusBarItem.backgroundColor = new vscode.ThemeColor(
-        'statusBarItem.errorBackground'
-      )
+      this.statusBarItem.text = iconOnly ? '$(warning)' : '$(warning) Setup Required'
+      this.statusBarItem.tooltip = 'AI Changelog: Click to run setup wizard'
+      this.statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground')
+    } else if (!status.hasCredential) {
+      this.statusBarItem.text = iconOnly ? '$(error)' : `$(error) ${status.provider}`
+      this.statusBarItem.tooltip = `AI Changelog\nProvider: ${status.provider}\nNo credential configured`
+      this.statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground')
     } else if (status.errors.length > 0) {
-      this.statusBarItem.text = `$(alert) AI Changelog: ${status.provider}`
-      this.statusBarItem.tooltip = `Issues:\n${status.errors.join('\n')}`
-      this.statusBarItem.backgroundColor = new vscode.ThemeColor(
-        'statusBarItem.warningBackground'
-      )
+      this.statusBarItem.text = iconOnly ? '$(alert)' : `$(alert) ${status.provider}`
+      this.statusBarItem.tooltip = `AI Changelog\nIssues:\n${status.errors.join('\n')}`
+      this.statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground')
     } else {
-      this.statusBarItem.text = `$(check) AI Changelog: ${status.provider}`
-      this.statusBarItem.tooltip = `Ready to generate\nProvider: ${status.provider}\nStorage: ${status.storageMode}`
+      this.statusBarItem.text = iconOnly
+        ? providerIcon
+        : `${providerIcon} ${status.provider} ${storageIcon}`
+      this.statusBarItem.tooltip = `AI Changelog\nProvider: ${status.provider}\nStorage: ${status.storageMode}\n\nClick for status`
       this.statusBarItem.backgroundColor = undefined
     }
 
     this.statusBarItem.show()
   }
 
-  static async getStatus(
-    configManager: ExtensionConfigurationManager
-  ): Promise<SetupStatus> {
+  static async getStatus(configManager: ExtensionConfigurationManager): Promise<SetupStatus> {
     const status: SetupStatus = {
       isComplete: configManager.isSetupComplete(),
       provider: configManager.getCurrentProvider(),
       storageMode: configManager.getStorageMode(),
-      hasApiKey: false,
+      hasCredential: false,
       errors: [],
     }
 
     if (status.isComplete) {
-      // Check if API key exists
+      // Check if a provider credential exists
       const provider = status.provider || 'openai'
 
       if (provider === 'ollama' || provider === 'lmstudio') {
-        status.hasApiKey = true // Local models don't need API keys
+        status.hasCredential = true // Local models don't need credentials
       } else {
         // Ensure config is initialized to load env vars
         if (!configManager.isInitialized()) {
           await configManager.initialize()
         }
 
-        // Check for API key in loaded config (includes env vars)
-        const keyName = configManager['getKeyNameForProvider'](provider)
-        const apiKey = configManager.get(keyName)
+        // Check for a provider credential in loaded config (includes env vars)
+        const keyName = configManager.getKeyNameForProvider(provider)
+        const credential = configManager.get(keyName)
 
-        status.hasApiKey = !!apiKey && apiKey.length > 0
+        status.hasCredential = !!credential && credential.length > 0
 
-        if (!status.hasApiKey) {
-          status.errors.push(`No API key found for ${provider}`)
-        }
-      }
-
-      // Check environment file if using env storage
-      if (status.storageMode === 'env') {
-        const hasEnv = await EnvFileService.hasEnvVars()
-        if (!hasEnv) {
-          status.errors.push('Storage mode is "env" but no .env file found')
+        if (!status.hasCredential) {
+          status.errors.push(`No credential found for ${provider}`)
         }
       }
     }
@@ -104,13 +108,20 @@ export class StatusService {
     return status
   }
 
-  static log(message: string, show: boolean = false) {
-    if (this.outputChannel) {
-      const timestamp = new Date().toLocaleTimeString()
-      this.outputChannel.appendLine(`[${timestamp}] ${message}`)
-      if (show) {
-        this.outputChannel.show()
-      }
+  static log(message: string, verbose = false, show = false) {
+    if (!this.outputChannel) return
+
+    // Check verbose logging setting
+    const config = vscode.workspace.getConfiguration('aiChangelog')
+    const verboseEnabled = config.get<boolean>('verboseLogging', false)
+
+    // Skip verbose logs if setting is disabled
+    if (verbose && !verboseEnabled) return
+
+    const timestamp = new Date().toLocaleTimeString()
+    this.outputChannel.appendLine(`[${timestamp}] ${message}`)
+    if (show) {
+      this.outputChannel.show()
     }
   }
 
@@ -121,10 +132,10 @@ export class StatusService {
       '# AI Changelog Generator - Configuration Status',
       '',
       '## Setup Status',
-      `- Setup Complete: ${status.isComplete ? '✅ Yes' : '❌ No'}`,
+      `- Setup Complete: ${status.isComplete ? '✓ Yes' : '✗ No'}`,
       `- AI Provider: ${status.provider || 'Not configured'}`,
       `- Storage Mode: ${status.storageMode || 'Not configured'}`,
-      `- Has API Key: ${status.hasApiKey ? '✅ Yes' : '❌ No'}`,
+      `- Has Credential: ${status.hasCredential ? '✓ Yes' : '✗ No'}`,
       '',
     ]
 
@@ -142,7 +153,6 @@ export class StatusService {
     lines.push(`- Temperature: ${wsConfig.get('temperature')}`)
     lines.push(`- Storage Mode: ${wsConfig.get('storageMode')}`)
     lines.push(`- Env File Path: ${wsConfig.get('envFilePath')}`)
-    lines.push(`- Auto Detect Env: ${wsConfig.get('autoDetectEnv')}`)
     lines.push(`- Analysis Mode: ${wsConfig.get('analysisMode')}`)
     lines.push('')
 
@@ -154,45 +164,85 @@ export class StatusService {
       lines.push('')
     } else if (status.provider === 'azure') {
       lines.push('## Azure Settings')
-      lines.push(`- Endpoint: ${wsConfig.get('azureEndpoint') || 'Not set'}`)
-      lines.push(
-        `- Deployment: ${wsConfig.get('azureDeploymentName') || 'Not set'}`
-      )
-      lines.push(`- API Version: ${wsConfig.get('azureApiVersion')}`)
+      // Read from VSCode settings first, fallback to config manager's internal config
+      const endpoint =
+        wsConfig.get('azureEndpoint') || configManager.get('AZURE_OPENAI_ENDPOINT') || 'Not set'
+      const deployment =
+        wsConfig.get('azureDeploymentName') ||
+        configManager.get('AZURE_OPENAI_DEPLOYMENT_NAME') ||
+        'Not set'
+
+      lines.push(`- Endpoint: ${endpoint}`)
+      lines.push(`- Deployment: ${deployment}`)
       lines.push('')
     } else if (status.provider === 'lmstudio') {
       lines.push('## LM Studio Settings')
-      lines.push(`- Base URL: ${wsConfig.get('lmstudioBaseUrl')}`)
+      lines.push(`- Base URL: ${wsConfig.get('lmStudioHost')}`)
       lines.push('')
-    }
-
-    // Environment file detection
-    if (wsConfig.get('autoDetectEnv')) {
-      const envVars = await EnvFileService.detectEnvironmentVariables()
-      if (Object.keys(envVars).length > 0) {
-        lines.push('## 🔍 Detected Environment Variables')
-        Object.keys(envVars).forEach((key) => {
-          lines.push(`- ${key}: ✅ Found`)
-        })
-        lines.push('')
-      }
     }
 
     // Recommendations
     lines.push('## 💡 Recommendations')
     if (!status.isComplete) {
       lines.push('- Run the setup wizard: `AI Changelog: Setup Wizard`')
-    } else if (!status.hasApiKey) {
+    } else if (!status.hasCredential) {
       lines.push(
-        `- Configure API key for ${status.provider}: \`AI Changelog: Configure AI Provider\``
-      )
-    } else if (status.storageMode === 'settings') {
-      lines.push(
-        '- Consider using secure storage instead of settings.json for better security'
+        `- Configure credentials for ${status.provider}: \`AI Changelog: Configure AI Provider\``
       )
     }
 
     // Open in new document
+    const doc = await vscode.workspace.openTextDocument({
+      content: lines.join('\n'),
+      language: 'markdown',
+    })
+    await vscode.window.showTextDocument(doc)
+  }
+
+  static async showEnvironmentDiagnostics(configManager: ExtensionConfigurationManager) {
+    if (!configManager.isInitialized()) {
+      await configManager.initialize()
+    }
+
+    const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
+    const availableProviders = configManager.getAvailableProviders()
+    const provider = configManager.getCurrentProvider()
+
+    const lines: string[] = [
+      '# AI Changelog - Environment Diagnostics',
+      '',
+      '## Active Runtime',
+      `- Provider: ${provider}`,
+      `- Storage Mode: ${configManager.getStorageMode()}`,
+      '',
+      '## Environment Discovery Settings',
+      `- envFilePath: ${wsConfig.get('envFilePath') || '(default)'}`,
+      `- useGlobalEnvironmentFiles: ${wsConfig.get('useGlobalEnvironmentFiles')}`,
+      `- globalEnvFilePath: ${wsConfig.get('globalEnvFilePath') || '(default)'}`,
+      `- useSystemEnvironmentVariables: ${wsConfig.get('useSystemEnvironmentVariables')}`,
+      '',
+      '## Resolved Provider Availability',
+      availableProviders.length > 0 ? `- ${availableProviders.join(', ')}` : '- none',
+      '',
+    ]
+
+    const keyChecks = [
+      'OPENAI_API_KEY',
+      'ANTHROPIC_API_KEY',
+      'GOOGLE_API_KEY',
+      'AZURE_OPENAI_KEY',
+      'HUGGINGFACE_API_KEY',
+      'GITHUB_COPILOT_TOKEN',
+      'OLLAMA_HOST',
+      'LMSTUDIO_BASE_URL',
+      'VERTEX_PROJECT_ID',
+    ]
+    lines.push('## Key Presence')
+    keyChecks.forEach((key) => {
+      const value = configManager.get(key)
+      lines.push(`- ${key}: ${value ? 'present' : 'missing'}`)
+    })
+
     const doc = await vscode.workspace.openTextDocument({
       content: lines.join('\n'),
       language: 'markdown',

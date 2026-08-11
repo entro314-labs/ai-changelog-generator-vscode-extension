@@ -1,10 +1,9 @@
 import * as vscode from 'vscode'
-import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager'
-import { StatusService } from '../services/StatusService'
+import { AIChangelogGenerator } from '@entro314labs/ai-changelog-generator'
+import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager.js'
+import { StatusService } from '../services/StatusService.js'
 
-export async function testConnection(
-  configManager: ExtensionConfigurationManager
-): Promise<void> {
+export async function testConnection(configManager: ExtensionConfigurationManager): Promise<void> {
   const provider = configManager.getCurrentProvider()
 
   StatusService.log(`Testing connection to ${provider}...`, true)
@@ -25,48 +24,43 @@ export async function testConnection(
         }
 
         // Check if API key exists (for cloud providers)
-        if (provider !== 'ollama' && provider !== 'lmstudio') {
-          // Check in config manager (which includes env vars)
-          const keyName = configManager['getKeyNameForProvider'](provider)
-          const apiKey = configManager.get(keyName)
-
-          if (!apiKey || apiKey.trim().length === 0) {
-            throw new Error(`No API key configured for ${provider}. Storage mode: ${configManager.getStorageMode()}`)
-          }
-          StatusService.log(`✓ API key found for ${provider}`)
-        }
+        StatusService.log(`Checking ${provider} configuration...`)
 
         progress.report({ increment: 30, message: 'Initializing...' })
-
-        // Try to import and initialize the ApplicationService
-        const { ApplicationService } = await import(
-          '@entro314labs/ai-changelog-generator/src/application/services/application.service.js'
-        )
 
         const workspaceFolders = vscode.workspace.workspaceFolders
         if (!workspaceFolders) {
           throw new Error('No workspace folder open')
         }
 
-        const appService = new ApplicationService({
-          configManager: configManager,
-          cwd: workspaceFolders[0].uri.fsPath,
+        // Export configuration object (includes credentials from secure sources)
+        const config = await configManager.exportForCoreLibrary()
+
+        const generator = new AIChangelogGenerator({
+          config,
+          repositoryPath: workspaceFolders[0].uri.fsPath,
+          silent: true,
         })
 
         progress.report({ increment: 40, message: 'Testing AI provider...' })
 
-        // This will test if the provider can be initialized
-        // For a real test, we'd need to make a small API call
-        StatusService.log(`✓ ${provider} provider initialized successfully`)
+        const result = await generator.validateProvider(provider)
+        if (!result?.success) {
+          throw new Error(result?.error || `Connection test failed for ${provider}`)
+        }
 
-        vscode.window.showInformationMessage(
-          `✅ Connection to ${provider} successful!\n\nProvider is configured and ready to use.`,
-          'View Details'
-        ).then((action) => {
-          if (action === 'View Details') {
-            vscode.commands.executeCommand('ai-changelog.showStatus')
-          }
-        })
+        StatusService.log(`✓ ${provider} connection validated`)
+
+        vscode.window
+          .showInformationMessage(
+            `✓ Connection to ${provider} successful.\n\nProvider responded to a live validation check.`,
+            'View Details'
+          )
+          .then((action) => {
+            if (action === 'View Details') {
+              vscode.commands.executeCommand('ai-changelog.showStatus')
+            }
+          })
 
         StatusService.log(`Connection test passed for ${provider}`)
       } catch (error) {
@@ -74,7 +68,7 @@ export async function testConnection(
         StatusService.log(`✗ Connection test failed: ${errorMessage}`)
 
         const action = await vscode.window.showErrorMessage(
-          `❌ Connection to ${provider} failed:\n\n${errorMessage}`,
+          `✗ Connection to ${provider} failed:\n\n${errorMessage}`,
           'View Logs',
           'Reconfigure',
           'Check Status'
@@ -87,6 +81,11 @@ export async function testConnection(
         } else if (action === 'Check Status') {
           vscode.commands.executeCommand('ai-changelog.showStatus')
         }
+
+        // Callers use rejection as the durable outcome boundary. Swallowing this
+        // error caused onboarding and settings to report success and mark setup
+        // complete after a failed live validation.
+        throw error
       }
     }
   )

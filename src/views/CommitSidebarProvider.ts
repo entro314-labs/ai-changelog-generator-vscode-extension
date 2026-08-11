@@ -1,10 +1,16 @@
 import * as vscode from 'vscode'
+import { execSync } from 'child_process'
 import { AIChangelogGenerator } from '@entro314labs/ai-changelog-generator'
-import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager'
-import { StatusService } from '../services/StatusService'
+import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager.js'
+import { StatusService } from '../services/StatusService.js'
+import { getNonce } from '../utils/nonce.js'
+import { discoverGitRepositories, getActiveRepository } from '../utils/gitDiscovery.js'
 
 export class CommitSidebarProvider implements vscode.WebviewViewProvider {
-  _view?: vscode.WebviewView
+  public static readonly viewType = 'ai-changelog-commit-view'
+  private _view?: vscode.WebviewView
+  private _cachedHtml?: string
+  private _lastRefreshTime: number = 0
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -13,7 +19,7 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
 
   public resolveWebviewView(
     webviewView: vscode.WebviewView,
-    context: vscode.WebviewViewResolveContext,
+    _context: vscode.WebviewViewResolveContext,
     _token: vscode.CancellationToken
   ) {
     this._view = webviewView
@@ -23,7 +29,19 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [this._extensionUri],
     }
 
-    webviewView.webview.html = this._getHtmlForWebview(webviewView.webview)
+    // Use cached HTML if available - don't regenerate on collapse/expand
+    if (this._cachedHtml) {
+      webviewView.webview.html = this._cachedHtml
+      StatusService.log('[CommitView] Using cached HTML', true)
+    } else {
+      this._cachedHtml = this._getHtmlForWebview(webviewView.webview)
+      webviewView.webview.html = this._cachedHtml
+      this._lastRefreshTime = Date.now()
+      StatusService.log('[CommitView] Generated new HTML', true)
+
+      // Only refresh data on initial load
+      setTimeout(() => this.refresh(), 1000)
+    }
 
     webviewView.webview.onDidReceiveMessage(async (data) => {
       switch (data.type) {
@@ -47,13 +65,10 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
           break
         case 'copyMessage':
           await vscode.env.clipboard.writeText(data.message)
-          vscode.window.showInformationMessage('✅ Commit message copied to clipboard!')
+          vscode.window.showInformationMessage('✓ Commit message copied to clipboard!')
           break
       }
     })
-
-    // Initial refresh
-    setTimeout(() => this.refresh(), 1000)
   }
 
   public async refresh() {
@@ -71,18 +86,11 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
       return
     }
 
-    // Always ensure the webview HTML is properly set before posting data
-    StatusService.log('[CommitView] Setting webview HTML', true)
-    this._view.webview.html = this._getHtmlForWebview(this._view.webview)
-
-    // Give the webview a moment to initialize before posting data
-    await new Promise(resolve => setTimeout(resolve, 100))
-
     StatusService.log('[CommitView] Starting refresh...', true)
 
     try {
-      const workspaceFolder = this.getWorkspaceFolder()
-      if (!workspaceFolder) {
+      const rootPath = await this.getGitRepository()
+      if (!rootPath) {
         StatusService.log('[CommitView] No workspace folder', true)
         this._view.webview.postMessage({
           type: 'error',
@@ -90,28 +98,27 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
         })
         return
       }
-
-      const rootPath = workspaceFolder.uri.fsPath
-      const configPath = require('path').join(rootPath, '.env.local')
-
       StatusService.log(`[CommitView] Repository: ${rootPath}`, true)
 
       // Use the AI Changelog Generator to analyze current changes
       StatusService.log('[CommitView] Creating generator...', true)
+
+      // Export configuration object (includes credentials from secure sources)
+      const config = await this._configManager.exportForCoreLibrary()
+
       const generator = new AIChangelogGenerator({
         repositoryPath: rootPath,
-        configPath: require('fs').existsSync(configPath) ? configPath : undefined,
         silent: true,
+        config, // Pass config object directly - no temp files!
       })
 
       StatusService.log('[CommitView] Calling analyzeCurrentChanges...', true)
 
       // Debug: manually check git status in the repository
-      const { execSync } = require('child_process')
       try {
         const gitResult = execSync('git status --short', {
           cwd: rootPath,
-          encoding: 'utf8'
+          encoding: 'utf8',
         })
         StatusService.log(`[CommitView] Direct git status result: "${gitResult}"`, true)
         StatusService.log(`[CommitView] Git status length: ${gitResult.length}`, true)
@@ -119,17 +126,13 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
         StatusService.log(`[CommitView] Git status failed: ${e.message}`, true)
       }
 
-      // Add timeout to prevent hanging
-      const timeoutPromise = new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Analysis timeout after 15 seconds')), 15000)
+      // Analyze changes - no timeout, core library handles its own timeouts
+      const analysis = await generator.analyzeCurrentChanges()
+
+      StatusService.log(
+        `[CommitView] Raw analysis keys: ${Object.keys(analysis || {}).join(', ')}`,
+        true
       )
-
-      const analysis = await Promise.race([
-        generator.analyzeCurrentChanges(),
-        timeoutPromise
-      ])
-
-      StatusService.log(`[CommitView] Raw analysis keys: ${Object.keys(analysis || {}).join(', ')}`, true)
       if (analysis.changes) {
         StatusService.log(`[CommitView] analysis.changes length: ${analysis.changes.length}`, true)
       }
@@ -143,7 +146,7 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
         importance: change.importance || 'medium',
         diff: change.diff || '',
         additions: change.additions || 0,
-        deletions: change.deletions || 0
+        deletions: change.deletions || 0,
       }))
 
       StatusService.log(`[CommitView] Extracted ${allFiles.length} files from changes`, true)
@@ -166,6 +169,47 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
   /**
    * Get the current workspace folder, handling multi-root workspaces
    */
+  private async getGitRepository(): Promise<string | undefined> {
+    const workspaceFolders = vscode.workspace.workspaceFolders
+    if (!workspaceFolders || workspaceFolders.length === 0) {
+      return undefined
+    }
+
+    // Discover git repositories (supports monorepos and nested repos)
+    const repos = await discoverGitRepositories(workspaceFolders[0])
+
+    if (repos.length === 0) {
+      StatusService.log('[CommitView] No git repositories found', true)
+      return undefined
+    }
+
+    if (repos.length > 1) {
+      StatusService.log(
+        `[CommitView] Found ${repos.length} git repositories (monorepo detected)`,
+        true
+      )
+    }
+
+    // Get the active repository based on current file
+    const activeRepo = getActiveRepository(repos)
+
+    if (activeRepo) {
+      StatusService.log(
+        `[CommitView] Using repository: ${activeRepo.name} at ${activeRepo.path}`,
+        true
+      )
+      if (activeRepo.isMonorepo) {
+        StatusService.log(
+          `[CommitView] Monorepo detected with ${activeRepo.subRepos?.length || 0} sub-repos`,
+          true
+        )
+      }
+      return activeRepo.path
+    }
+
+    return repos[0].path
+  }
+
   private getWorkspaceFolder(): vscode.WorkspaceFolder | undefined {
     const workspaceFolders = vscode.workspace.workspaceFolders
     if (!workspaceFolders || workspaceFolders.length === 0) {
@@ -187,12 +231,11 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private async generateCommitMessage() {
-    const workspaceFolder = this.getWorkspaceFolder()
-    if (!workspaceFolder) {
+    const rootPath = await this.getGitRepository()
+    if (!rootPath) {
       vscode.window.showErrorMessage('No workspace folder open')
       return
     }
-    const rootPath = workspaceFolder.uri.fsPath
 
     try {
       vscode.window.withProgress(
@@ -208,44 +251,54 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
               await this._configManager.initialize()
             }
 
-            const configPath = require('path').join(rootPath, '.env.local')
+            // Export configuration object (includes credentials from secure sources)
+            const coreConfig = await this._configManager.exportForCoreLibrary()
 
             // Create AI Changelog Generator with configuration
             const generator = new AIChangelogGenerator({
               repositoryPath: rootPath,
-              configPath: require('fs').existsSync(configPath) ? configPath : undefined,
               silent: true,
+              config: coreConfig, // Pass config object directly - no temp files!
             })
-
-            // Analyze current changes
-            const analysis = await generator.analyzeCurrentChanges()
-
-            StatusService.log(`[CommitView] Generate: analysis keys = ${Object.keys(analysis || {}).join(', ')}`, true)
-            StatusService.log(`[CommitView] Generate: changes count = ${analysis.changes?.length || 0}`, true)
 
             // Get settings
             const config = vscode.workspace.getConfiguration('aiChangelog')
             const conventionalEnabled = config.get<boolean>('conventionalCommits.enabled', true)
-            const strictValidation = config.get<boolean>('conventionalCommits.strictValidation', false)
+            const strictValidation = config.get<boolean>(
+              'conventionalCommits.strictValidation',
+              false
+            )
 
-            StatusService.log(`[CommitView] Settings: conventional=${conventionalEnabled}, strict=${strictValidation}`, true)
+            StatusService.log(
+              `[CommitView] Settings: conventional=${conventionalEnabled}, strict=${strictValidation}`,
+              true
+            )
 
-            // Use the proper ApplicationService method with AI + branch intelligence + validation
-            const result = await (generator as any).appService.generateCommitMessage({
+            // Use the proper generateCommitMessage method with AI + branch intelligence + validation
+            const result = await generator.generateCommitMessage({
               enableValidation: conventionalEnabled,
-              strictValidation
+              strictValidation,
             })
 
-            if (!result || !result.message) {
+            if (!result?.message) {
               throw new Error('Failed to generate commit message - no result returned')
             }
 
             StatusService.log(`[CommitView] Generated message: ${result.message}`, true)
-            StatusService.log(`[CommitView] Validation score: ${result.validation?.score || 0}/100`, true)
+            StatusService.log(
+              `[CommitView] Validation score: ${result.validation?.score || 0}/100`,
+              true
+            )
             StatusService.log(`[CommitView] Full result object:`, true)
             StatusService.log(JSON.stringify(result, null, 2), true)
-            StatusService.log(`[CommitView] Branch: ${result.branchAnalysis?.branch || 'unknown'}`, true)
-            StatusService.log(`[CommitView] Suggested type: ${result.suggestedType?.type || 'chore'}`, true)
+            StatusService.log(
+              `[CommitView] Branch: ${result.branchAnalysis?.branch || 'unknown'}`,
+              true
+            )
+            StatusService.log(
+              `[CommitView] Suggested type: ${result.suggestedType?.type || 'chore'}`,
+              true
+            )
 
             // Build suggestions from the result
             const suggestions: string[] = [result.message]
@@ -257,8 +310,10 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
             }
 
             // Add generic fallback
-            const fileCount = analysis.changes?.length || 0
-            suggestions.push(`${result.suggestedType.type}: update ${fileCount} ${fileCount === 1 ? 'file' : 'files'}`)
+            const fileCount = result.stagedFiles?.length || 0
+            suggestions.push(
+              `${result.suggestedType.type}: update ${fileCount} ${fileCount === 1 ? 'file' : 'files'}`
+            )
 
             StatusService.log(`[CommitView] Suggestions: ${JSON.stringify(suggestions)}`, true)
 
@@ -267,23 +322,33 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
               type: 'commitMessage',
               message: result.message,
               suggestions,
+              // Strict mode rejects invalid messages: the view must not offer to
+              // insert one the setting says should be rejected.
+              blocked: result.blocked === true,
+              blockedReason: result.blockedReason,
               validation: {
                 score: result.validation?.score || 0,
                 errors: result.validation?.errors || [],
                 warnings: result.validation?.warnings || [],
-                suggestions: result.validation?.suggestions || []
+                suggestions: result.validation?.suggestions || [],
               },
               branchInfo: {
                 branch: result.branchAnalysis?.branch || 'unknown',
                 type: result.suggestedType?.type || 'chore',
-                ticket: result.branchAnalysis?.ticket
-              }
+                ticket: result.branchAnalysis?.ticket,
+              },
             })
           } catch (error: any) {
+            if (error instanceof Error && error.message.includes('No staged changes detected')) {
+              vscode.window.showWarningMessage(
+                'No staged changes detected. Stage the files you want to commit first.'
+              )
+              return
+            }
             StatusService.log(`[CommitView] Generate error: ${error.message}`, true)
             this._view?.webview.postMessage({
               type: 'error',
-              message: `Failed to generate: ${error.message}`
+              message: `Failed to generate: ${error.message}`,
             })
             vscode.window.showErrorMessage(`Failed to generate commit message: ${error.message}`)
           }
@@ -297,13 +362,11 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
 
   private async useCommitMessage(message: string) {
     try {
-      const workspaceFolder = this.getWorkspaceFolder()
-      if (!workspaceFolder) {
+      const rootPath = await this.getGitRepository()
+      if (!rootPath) {
         vscode.window.showErrorMessage('No workspace folder open')
         return
       }
-
-      const rootPath = workspaceFolder.uri.fsPath
 
       // Populate SCM Input
       const gitExtension = vscode.extensions.getExtension('vscode.git')
@@ -313,22 +376,23 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
         const git = gitExtension.exports.getAPI(1)
 
         // Find the repository for this workspace folder
-        const repo = git.repositories.find((r: any) =>
-          r.rootUri.fsPath === rootPath
-        ) || git.repositories[0]
+        const repo =
+          git.repositories.find((r: any) => r.rootUri.fsPath === rootPath) || git.repositories[0]
 
         if (repo) {
           repo.inputBox.value = message
           StatusService.log(`[CommitView] Set inputBox value`, true)
 
-          vscode.window.showInformationMessage(
-            `✅ Commit message set in Source Control!`,
-            'Open Source Control'
-          ).then(choice => {
-            if (choice === 'Open Source Control') {
-              vscode.commands.executeCommand('workbench.view.scm')
-            }
-          })
+          vscode.window
+            .showInformationMessage(
+              `✓ Commit message set in Source Control!`,
+              'Open Source Control'
+            )
+            .then((choice) => {
+              if (choice === 'Open Source Control') {
+                vscode.commands.executeCommand('workbench.view.scm')
+              }
+            })
         } else {
           await vscode.env.clipboard.writeText(message)
           vscode.window.showWarningMessage('Copied to clipboard - could not find Git repository')
@@ -345,85 +409,290 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private _getHtmlForWebview(webview: vscode.Webview) {
+    const nonce = getNonce()
     return `<!DOCTYPE html>
 			<html lang="en">
 			<head>
 				<meta charset="UTF-8">
 				<meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${webview.cspSource} https://microsoft.github.io;">
 				<title>AI Commit Assistant</title>
-                <link href="https://unpkg.com/@phosphor-icons/web@2.0.3/src/regular/style.css" rel="stylesheet" />
                 <style>
-                    body { font-family: var(--vscode-font-family); color: var(--vscode-foreground); padding: 10px; }
-                    .file-item { display: flex; align-items: center; margin-bottom: 5px; padding: 5px; background: var(--vscode-list-hoverBackground); border-radius: 4px; }
-                    .file-status { width: 20px; font-weight: bold; margin-right: 10px; }
-                    .file-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-                    .button { background-color: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 8px 12px; cursor: pointer; width: 100%; margin-top: 10px; border-radius: 2px; display: flex; align-items: center; justify-content: center; gap: 6px; }
-                    .button:hover { background-color: var(--vscode-button-hoverBackground); }
-                    .button-secondary { background-color: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
-                    .button-secondary:hover { background-color: var(--vscode-button-secondaryHoverBackground); }
-                    .error { color: var(--vscode-errorForeground); }
-                    .commit-message-container { margin-top: 20px; padding: 12px; background: var(--vscode-editor-background); border: 1px solid var(--vscode-panel-border); border-radius: 4px; display: none; }
-                    .commit-message-header { font-weight: bold; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
-                    .commit-message-score { font-size: 12px; color: var(--vscode-descriptionForeground); }
-                    .commit-message-text { font-family: var(--vscode-editor-font-family); font-size: 13px; white-space: pre-wrap; padding: 10px; background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border); border-radius: 2px; margin: 10px 0; line-height: 1.5; }
-                    .commit-message-actions { display: flex; gap: 8px; margin-top: 10px; }
-                    .commit-message-actions button { flex: 1; }
-                    .branch-info { font-size: 12px; color: var(--vscode-descriptionForeground); margin: 8px 0; display: flex; align-items: center; gap: 6px; }
-                    .section-header { display: flex; align-items: center; gap: 8px; }
-                    .ph { font-size: 16px; }
-                    .validation-item { display: flex; align-items: center; gap: 6px; margin: 4px 0; font-size: 12px; }
-                    .validation-error { color: var(--vscode-errorForeground); }
-                    .validation-warning { color: var(--vscode-editorWarning-foreground); }
+                    @font-face {
+                      font-family: 'codicon';
+                      src: url('https://microsoft.github.io/vscode-codicons/dist/codicon.ttf') format('truetype');
+                    }
+                    .codicon {
+                      font-family: 'codicon';
+                      font-size: inherit;
+                      display: inline-block;
+                      text-decoration: none;
+                      text-rendering: auto;
+                      text-align: center;
+                      -webkit-font-smoothing: antialiased;
+                    }
+                    .codicon-folder:before { content: '\\ea83'; }
+                    .codicon-sparkle:before { content: '\\eb56'; }
+                    .codicon-file-text:before { content: '\\ea7c'; }
+                    .codicon-git-branch:before { content: '\\ea99'; }
+                    .codicon-tag:before { content: '\\eb70'; }
+                    .codicon-check-circle:before { content: '\\eba4'; }
+                    .codicon-copy:before { content: '\\ebcc'; }
+                    .codicon-x-circle:before { content: '\\eb98'; }
+                    .codicon-warning:before { content: '\\ea6c'; }
+                    .codicon-ticket:before { content: '\\eb66'; }
+                    * { margin: 0; padding: 0; box-sizing: border-box; }
+                    body {
+                        font-family: var(--vscode-font-family);
+                        font-size: 13px;
+                        color: var(--vscode-foreground);
+                        background: var(--vscode-sideBar-background);
+                        padding: 16px;
+                        line-height: 1.5;
+                    }
+                    .section-title {
+                        font-size: 12px;
+                        font-weight: 600;
+                        text-transform: uppercase;
+                        letter-spacing: 0.5px;
+                        color: var(--vscode-descriptionForeground);
+                        margin-bottom: 12px;
+                        display: flex;
+                        align-items: center;
+                        gap: 8px;
+                    }
+                    .file-list { display: flex; flex-direction: column; gap: 6px; }
+                    .file-item {
+                        display: flex;
+                        align-items: center;
+                        gap: 10px;
+                        padding: 10px 12px;
+                        background: var(--vscode-editor-background);
+                        border: 1px solid var(--vscode-panel-border);
+                        border-radius: 6px;
+                        transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
+                        cursor: default;
+                    }
+                    .file-item:hover {
+                        border-color: var(--vscode-focusBorder);
+                        box-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
+                    }
+                    .file-status {
+                        flex-shrink: 0;
+                        width: 18px;
+                        height: 18px;
+                        display: flex;
+                        align-items: center;
+                        justify-content: center;
+                        font-size: 10px;
+                        font-weight: 600;
+                        border-radius: 3px;
+                        background: var(--vscode-badge-background);
+                        color: var(--vscode-badge-foreground);
+                    }
+                    .file-path {
+                        flex: 1;
+                        font-size: 12px;
+                        overflow: hidden;
+                        text-overflow: ellipsis;
+                        white-space: nowrap;
+                    }
+                    .btn {
+                        display: inline-flex;
+                        align-items: center;
+                        justify-content: center;
+                        gap: 8px;
+                        padding: 10px 16px;
+                        font-size: 13px;
+                        font-weight: 500;
+                        border: none;
+                        border-radius: 6px;
+                        cursor: pointer;
+                        transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
+                        width: 100%;
+                        margin-top: 16px;
+                    }
+                    .btn:hover { transform: translateY(-1px); }
+                    .btn-primary {
+                        background: var(--vscode-button-background);
+                        color: var(--vscode-button-foreground);
+                    }
+                    .btn-primary:hover { background: var(--vscode-button-hoverBackground); }
+                    .btn-secondary {
+                        background: var(--vscode-button-secondaryBackground);
+                        color: var(--vscode-button-secondaryForeground);
+                    }
+                    .btn-secondary:hover { background: var(--vscode-button-secondaryHoverBackground); }
+                    .card {
+                        margin-top: 20px;
+                        padding: 16px;
+                        background: var(--vscode-editor-background);
+                        border: 1px solid var(--vscode-panel-border);
+                        border-radius: 8px;
+                        display: none;
+                    }
+                    .card-header {
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        margin-bottom: 12px;
+                    }
+                    .card-title {
+                        font-size: 14px;
+                        font-weight: 600;
+                        display: flex;
+                        align-items: center;
+                        gap: 8px;
+                    }
+                    .badge {
+                        display: inline-flex;
+                        align-items: center;
+                        gap: 4px;
+                        padding: 2px 8px;
+                        font-size: 11px;
+                        font-weight: 500;
+                        border-radius: 4px;
+                        background: var(--vscode-badge-background);
+                        color: var(--vscode-badge-foreground);
+                    }
+                    .message-text {
+                        font-family: var(--vscode-editor-font-family);
+                        font-size: 13px;
+                        white-space: pre-wrap;
+                        padding: 12px;
+                        background: var(--vscode-input-background);
+                        border: 1px solid var(--vscode-input-border);
+                        border-radius: 6px;
+                        margin: 12px 0;
+                        line-height: 1.6;
+                    }
+                    .meta-info {
+                        font-size: 12px;
+                        color: var(--vscode-descriptionForeground);
+                        margin-bottom: 12px;
+                        display: flex;
+                        align-items: center;
+                        gap: 8px;
+                    }
+                    .btn-group { display: flex; gap: 8px; margin-top: 12px; }
+                    .btn-group .btn { margin-top: 0; }
+                    .validation-list { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+                    .validation-item {
+                        display: flex;
+                        align-items: center;
+                        gap: 8px;
+                        font-size: 12px;
+                        padding: 6px 8px;
+                        border-radius: 4px;
+                    }
+                    .validation-error {
+                        color: var(--vscode-errorForeground);
+                        background: rgba(255, 0, 0, 0.1);
+                    }
+                    .validation-warning {
+                        color: var(--vscode-editorWarning-foreground);
+                        background: rgba(255, 165, 0, 0.1);
+                    }
+                    .empty-state {
+                        text-align: center;
+                        padding: 32px 16px;
+                        color: var(--vscode-descriptionForeground);
+                        font-size: 12px;
+                    }
                 </style>
             </head>
             <body>
-                <h3 class="section-header"><i class="ph ph-folder-open"></i>Changed Files</h3>
-                <div id="file-list"></div>
-                <button class="button" onclick="handleGenerate()">
-                    <i class="ph ph-sparkle"></i>
+                <div class="section-title">
+                    <span class="codicon codicon-folder"></span>
+                    <span>Changed Files</span>
+                </div>
+                <div id="file-list" class="file-list"></div>
+                <button class="btn btn-primary" onclick="handleGenerate()">
+                    <span class="codicon codicon-sparkle"></span>
                     <span>Generate Commit Message</span>
                 </button>
 
-                <div id="commit-message-container" class="commit-message-container">
-                    <div class="commit-message-header">
-                        <span class="section-header"><i class="ph ph-file-text"></i>Generated Commit Message</span>
-                        <span id="validation-score" class="commit-message-score"></span>
+                <div id="commit-message-container" class="card">
+                    <div class="card-header">
+                        <div class="card-title">
+                            <span class="codicon codicon-file-text"></span>
+                            <span>Commit Message</span>
+                        </div>
+                        <span id="validation-score" class="badge"></span>
                     </div>
-                    <div id="branch-info" class="branch-info"></div>
-                    <div id="commit-message-text" class="commit-message-text"></div>
-                    <div id="validation-feedback"></div>
-                    <div class="commit-message-actions">
-                        <button class="button" onclick="handleUseMessage()">
-                            <i class="ph ph-check-circle"></i>
-                            <span>Use This Message</span>
+                    <div id="branch-info" class="meta-info"></div>
+                    <div id="commit-message-text" class="message-text"></div>
+                    <div id="validation-feedback" class="validation-list"></div>
+                    <div class="btn-group">
+                        <button id="use-message-btn" class="btn btn-primary" onclick="handleUseMessage()">
+                            <span class="codicon codicon-check-circle"></span>
+                            <span>Use Message</span>
                         </button>
-                        <button class="button button-secondary" onclick="handleCopyMessage()">
-                            <i class="ph ph-copy"></i>
+                        <button class="btn btn-secondary" onclick="handleCopyMessage()">
+                            <span class="codicon codicon-copy"></span>
                             <span>Copy</span>
                         </button>
                     </div>
                 </div>
 
-                <script>
+                <script nonce="${nonce}">
                     const vscode = acquireVsCodeApi();
                     let currentMessage = '';
+
+                    // Element builders. Everything repository-controlled goes in as
+                    // textContent, so only the static class/icon names below are ever
+                    // interpreted as markup.
+                    function el(tag, className, text) {
+                        const node = document.createElement(tag);
+                        if (className) node.className = className;
+                        if (text !== undefined && text !== null) node.textContent = String(text);
+                        return node;
+                    }
+
+                    function icon(name) {
+                        return el('span', 'codicon ' + name);
+                    }
+
+                    function validationRow(severityClass, iconName, text) {
+                        const row = el('div', 'validation-item ' + severityClass);
+                        row.appendChild(icon(iconName));
+                        row.appendChild(el('span', null, text));
+                        return row;
+                    }
+
+                    function buildEmptyState(iconName, text) {
+                        const wrap = el('div', 'empty-state');
+                        const glyph = icon(iconName);
+                        glyph.style.fontSize = '32px';
+                        glyph.style.opacity = '0.3';
+                        glyph.style.marginBottom = '8px';
+                        wrap.appendChild(glyph);
+                        wrap.appendChild(el('div', null, text));
+                        return wrap;
+                    }
 
                     window.addEventListener('message', event => {
                         const message = event.data;
                         const list = document.getElementById('file-list');
 
                         if (message.type === 'update') {
+                            list.replaceChildren();
+
                             if (message.files.length === 0) {
-                                list.innerHTML = '<p>No changes detected.</p>';
+                                list.appendChild(buildEmptyState('codicon-folder', 'No changes detected'));
                                 return;
                             }
 
-                            list.innerHTML = message.files.map(f => \`
-                                <div class="file-item" title="\${f.category} - \${f.importance}">
-                                    <span class="file-status">\${f.status}</span>
-                                    <span class="file-path">\${f.filePath}</span>
-                                </div>
-                            \`).join('');
+                            for (const f of message.files) {
+                                const item = el('div', 'file-item');
+                                // Branch names, ticket ids and file paths are repository-controlled.
+                                // They are assigned as text so a crafted path or ref cannot inject
+                                // markup and misrepresent what is about to be committed.
+                                item.title = \`\${f.category} - \${f.importance}\`;
+                                item.appendChild(el('div', 'file-status', f.status));
+                                item.appendChild(el('div', 'file-path', f.filePath));
+                                list.appendChild(item);
+                            }
                         } else if (message.type === 'commitMessage') {
                             currentMessage = message.message;
                             const container = document.getElementById('commit-message-container');
@@ -431,35 +700,48 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
                             const scoreEl = document.getElementById('validation-score');
                             const branchInfo = document.getElementById('branch-info');
                             const feedback = document.getElementById('validation-feedback');
+                            const useBtn = document.getElementById('use-message-btn');
 
                             messageText.textContent = message.message;
-                            scoreEl.textContent = \`Score: \${message.validation.score}/100\`;
+                            scoreEl.textContent = \`\${message.validation.score}/100\`;
 
-                            // Branch info
-                            let branchHtml = \`<i class="ph ph-git-branch"></i> Branch: \${message.branchInfo.branch} | Type: \${message.branchInfo.type}\`;
+                            branchInfo.replaceChildren(
+                                icon('codicon-git-branch'),
+                                document.createTextNode(\` \${message.branchInfo.branch} · \${message.branchInfo.type}\`)
+                            );
                             if (message.branchInfo.ticket) {
-                                branchHtml += \` | <i class="ph ph-ticket"></i> \${message.branchInfo.ticket}\`;
+                                branchInfo.appendChild(document.createTextNode(' · '));
+                                branchInfo.appendChild(icon('codicon-ticket'));
+                                branchInfo.appendChild(document.createTextNode(\` \${message.branchInfo.ticket}\`));
                             }
-                            branchInfo.innerHTML = branchHtml;
 
-                            // Validation feedback
-                            let feedbackHtml = '';
-                            if (message.validation.errors.length > 0) {
-                                feedbackHtml += message.validation.errors.map(e =>
-                                    \`<div class="validation-item validation-error"><i class="ph ph-x-circle"></i>\${e}</div>\`
-                                ).join('');
+                            feedback.replaceChildren();
+                            for (const e of message.validation.errors) {
+                                feedback.appendChild(validationRow('validation-error', 'codicon-x-circle', e));
                             }
-                            if (message.validation.warnings.length > 0) {
-                                feedbackHtml += message.validation.warnings.map(w =>
-                                    \`<div class="validation-item validation-warning"><i class="ph ph-warning"></i>\${w}</div>\`
-                                ).join('');
+                            for (const w of message.validation.warnings) {
+                                feedback.appendChild(validationRow('validation-warning', 'codicon-warning', w));
                             }
-                            feedback.innerHTML = feedbackHtml;
+                            if (message.blocked) {
+                                feedback.appendChild(validationRow(
+                                    'validation-error',
+                                    'codicon-error',
+                                    message.blockedReason || 'Strict validation failed - this message cannot be used.'
+                                ));
+                            }
+
+                            // Strict validation means "reject invalid messages", so insertion
+                            // is disabled rather than merely warned about.
+                            useBtn.disabled = message.blocked === true;
+                            useBtn.title = message.blocked
+                                ? (message.blockedReason || 'Strict validation failed')
+                                : '';
 
                             container.style.display = 'block';
                             container.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
                         } else if (message.type === 'error') {
-                            list.innerHTML = \`<p class="error">\${message.message}</p>\`;
+                            const p = el('p', 'error', message.message);
+                            list.replaceChildren(p);
                         }
                     });
 
@@ -484,13 +766,27 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   private _getSetupRequiredHtml() {
+    const nonce = getNonce()
     return `<!DOCTYPE html>
 			<html lang="en">
 			<head>
 				<meta charset="UTF-8">
 				<meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src https://microsoft.github.io;">
 				<title>AI Commit Assistant - Setup Required</title>
                 <style>
+                    @font-face {
+                      font-family: 'codicon';
+                      src: url('https://microsoft.github.io/vscode-codicons/dist/codicon.ttf') format('truetype');
+                    }
+                    .codicon {
+                      font-family: 'codicon';
+                      font-size: inherit;
+                      display: inline-block;
+                    }
+                    .codicon-rocket:before { content: '\\eb44'; }
+                    .codicon-target:before { content: '\\eb5a'; }
+                    .codicon-book:before { content: '\\ea52'; }
                     body {
                         font-family: var(--vscode-font-family);
                         color: var(--vscode-foreground);
@@ -537,7 +833,7 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
 			</head>
 			<body>
                 <div class="welcome">
-                    <div class="icon">🚀</div>
+                    <div class="icon"><span class="codicon codicon-rocket"></span></div>
                     <h2>Welcome to AI Changelog Generator!</h2>
                     <p>
                         Generate intelligent commit messages and changelogs<br/>
@@ -545,17 +841,17 @@ export class CommitSidebarProvider implements vscode.WebviewViewProvider {
                     </p>
                     <p style="margin-top: 30px;">
                         <button class="button" onclick="runSetup()">
-                            🎯 Run Setup Wizard
+                            <span class="codicon codicon-target"></span> Run Setup Wizard
                         </button>
                     </p>
                     <p>
                         <button class="button button-secondary" onclick="openDocs()">
-                            📖 View Documentation
+                            <span class="codicon codicon-book"></span> View Documentation
                         </button>
                     </p>
                 </div>
 
-                <script>
+                <script nonce="${nonce}">
                     const vscode = acquireVsCodeApi();
 
                     function runSetup() {

@@ -1,32 +1,141 @@
 import * as vscode from 'vscode'
-import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager'
-import { EnvFileService } from '../services/EnvFileService'
-import { StatusService } from '../services/StatusService'
+import { ExtensionConfigurationManager } from '../services/ExtensionConfigurationManager.js'
+import { StatusService } from '../services/StatusService.js'
+import { getNonce } from '../utils/nonce.js'
 
+/**
+ * Credential option for the UI
+ */
+interface CredentialOption {
+  id: string
+  provider: string
+  providerDisplayName: string
+  source: string
+  sourceDisplayName: string
+  authType: string
+  isRecommended: boolean
+  description: string
+}
+
+/**
+ * Provider option for manual configuration
+ */
+interface ProviderOption {
+  id: string
+  name: string
+  description: string
+  icon: string
+  category: 'cloud' | 'local'
+  supportsOAuth: boolean
+  requiresApiKey: boolean
+}
+
+/**
+ * Detection-first Onboarding Panel Provider
+ *
+ * Flow:
+ * 1. Automatic credential detection on open
+ * 2. Show discovered credentials with choice to use or configure manually
+ * 3. If manual: show provider selection, then auth method, then input
+ * 4. Test connection and complete setup
+ */
 export class OnboardingPanelProvider {
   public static currentPanel: OnboardingPanelProvider | undefined
   private readonly _panel: vscode.WebviewPanel
   private _disposables: vscode.Disposable[] = []
 
+  // All supported providers
+  private readonly _providers: ProviderOption[] = [
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      description: 'GPT-5 series, o3/o4 reasoning models',
+      icon: '<span class="codicon codicon-robot"></span>',
+      category: 'cloud',
+      supportsOAuth: false,
+      requiresApiKey: true,
+    },
+    {
+      id: 'anthropic',
+      name: 'Anthropic',
+      description: 'Claude 4.5 Opus, Sonnet, Haiku',
+      icon: '<span class="codicon codicon-lightbulb"></span>',
+      category: 'cloud',
+      supportsOAuth: false,
+      requiresApiKey: true,
+    },
+    {
+      id: 'google',
+      name: 'Google Gemini',
+      description: 'Gemini 3 Pro/Flash, 2.5 series',
+      icon: '<span class="codicon codicon-sparkle"></span>',
+      category: 'cloud',
+      supportsOAuth: true,
+      requiresApiKey: true,
+    },
+    {
+      id: 'azure',
+      name: 'Azure OpenAI',
+      description: 'Enterprise OpenAI deployments',
+      icon: '<span class="codicon codicon-cloud"></span>',
+      category: 'cloud',
+      supportsOAuth: true,
+      requiresApiKey: true,
+    },
+    {
+      id: 'github-copilot',
+      name: 'GitHub Copilot',
+      description: 'Uses your GitHub Copilot subscription',
+      icon: '<span class="codicon codicon-github"></span>',
+      category: 'cloud',
+      supportsOAuth: true,
+      requiresApiKey: false,
+    },
+    {
+      id: 'huggingface',
+      name: 'Hugging Face',
+      description: 'DeepSeek, Qwen, Llama, Mistral',
+      icon: '<span class="codicon codicon-heart"></span>',
+      category: 'cloud',
+      supportsOAuth: false,
+      requiresApiKey: true,
+    },
+    {
+      id: 'ollama',
+      name: 'Ollama',
+      description: 'Llama 3.3, DeepSeek-R1, Gemma 3',
+      icon: '<span class="codicon codicon-hubot"></span>',
+      category: 'local',
+      supportsOAuth: false,
+      requiresApiKey: false,
+    },
+    {
+      id: 'lmstudio',
+      name: 'LM Studio',
+      description: 'Any GGUF model locally',
+      icon: '<span class="codicon codicon-vm"></span>',
+      category: 'local',
+      supportsOAuth: false,
+      requiresApiKey: false,
+    },
+  ]
+
   public static createOrShow(
     extensionUri: vscode.Uri,
     configManager: ExtensionConfigurationManager
   ) {
-    // Open in the active editor column, or first column if none active
     const column = vscode.window.activeTextEditor
       ? vscode.window.activeTextEditor.viewColumn
       : vscode.ViewColumn.One
 
-    // If we already have a panel, show it
     if (OnboardingPanelProvider.currentPanel) {
       OnboardingPanelProvider.currentPanel._panel.reveal(column)
       return
     }
 
-    // Otherwise, create a new panel in the main editor area
     const panel = vscode.window.createWebviewPanel(
       'aiChangelogOnboarding',
-      '🚀 AI Changelog Setup',
+      'AI Changelog Setup',
       column || vscode.ViewColumn.One,
       {
         enableScripts: true,
@@ -49,390 +158,524 @@ export class OnboardingPanelProvider {
   ) {
     this._panel = panel
 
-    // Set the webview's initial html content
-    this._panel.webview.html = this._getHtmlForWebview(this._panel.webview)
+    this._panel.webview.html = this._getHtmlForWebview()
 
-    // Listen for when the panel is disposed
     this._panel.onDidDispose(() => this.dispose(), null, this._disposables)
 
-    // Handle messages from the webview
     this._panel.webview.onDidReceiveMessage(
       async (message) => {
-        switch (message.type) {
-          case 'testStorageMode':
-            await this._testStorageMode(message.mode)
-            break
-          case 'testProvider':
-            await this._testProvider(message.provider)
-            break
-          case 'testApiKey':
-            await this._testApiKey(message.provider, message.apiKey)
-            break
-          case 'saveConfiguration':
-            await this._saveConfiguration(message.config)
-            break
-          case 'testFullConnection':
-            await this._testFullConnection()
-            break
-          case 'skipSetup':
-            await this._skipSetup()
-            break
-          case 'loadCurrentConfig':
-            await this._loadCurrentConfig()
-            break
-        }
+        await this._handleMessage(message)
       },
       null,
       this._disposables
     )
 
-    // Load current configuration
-    this._loadCurrentConfig()
+    // Start credential detection immediately
+    this._detectCredentials()
   }
 
-  private async _testStorageMode(mode: string) {
-    StatusService.log(`[Onboarding] Testing storage mode: ${mode}`)
+  /**
+   * Detect all available credentials and send to webview
+   */
+  private async _detectCredentials(): Promise<void> {
+    StatusService.log('[Onboarding] Starting credential detection...')
+
+    this._sendMessage({ type: 'detectionStarted' })
 
     try {
-      if (mode === 'env') {
-        const envVars = await EnvFileService.detectEnvironmentVariables()
-        const keyCount = Object.keys(envVars).length
+      const credentialAdapter = this._configManager.getCredentialAdapter()
+      if (!credentialAdapter) {
+        throw new Error('Credential adapter not initialized')
+      }
 
-        if (keyCount > 0) {
-          // Send detected env vars to auto-fill the form
-          this._sendMessage({
-            type: 'validationResult',
-            step: 'storage',
-            success: true,
-            message: `✅ Found ${keyCount} configuration(s) in .env files`,
-            data: { keys: Object.keys(envVars), envVars },
-          })
+      // Get credential status from the unified adapter
+      const credentialStatus = await credentialAdapter.getCredentialStatus()
 
-          // Also send a message to pre-fill the form with detected values
-          this._sendMessage({
-            type: 'envDetected',
-            envVars,
-          })
-        } else {
-          this._sendMessage({
-            type: 'validationResult',
-            step: 'storage',
-            success: false,
-            message: '⚠️ No .env file found. You can create one or choose a different storage mode.',
+      // Also check for local providers
+      const localProviders = await this._checkLocalProviders()
+
+      // Build credential options for UI
+      const credentialOptions: CredentialOption[] = []
+
+      for (const status of credentialStatus) {
+        if (status.hasCredential) {
+          credentialOptions.push({
+            id: `${status.provider}::${status.source}`,
+            provider: status.provider,
+            providerDisplayName: this._getProviderDisplayName(status.provider),
+            source: status.source || 'unknown',
+            sourceDisplayName: status.sourceLabel || status.source || 'Unknown',
+            authType: status.authType || 'api_key',
+            isRecommended: status.authType === 'oauth_token',
+            description: this._getCredentialDescriptionFromStatus(status),
           })
         }
-      } else if (mode === 'secrets') {
-        this._sendMessage({
-          type: 'validationResult',
-          step: 'storage',
-          success: true,
-          message: '✅ Secure storage is available and ready to use',
-        })
-      } else if (mode === 'settings') {
-        this._sendMessage({
-          type: 'validationResult',
-          step: 'storage',
-          success: true,
-          message: '⚠️ Settings storage works but stores keys in plain text (not recommended)',
-        })
       }
+
+      // Sort: OAuth first, then by provider name
+      credentialOptions.sort((a, b) => {
+        if (a.isRecommended !== b.isRecommended) {
+          return a.isRecommended ? -1 : 1
+        }
+        return a.providerDisplayName.localeCompare(b.providerDisplayName)
+      })
+
+      StatusService.log(
+        `[Onboarding] Found ${credentialOptions.length} credentials, ${localProviders.length} local providers`
+      )
+
+      this._sendMessage({
+        type: 'detectionComplete',
+        credentials: credentialOptions,
+        localProviders,
+        hasCredentials: credentialOptions.length > 0 || localProviders.length > 0,
+      })
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
+      StatusService.log(`[Onboarding] Detection failed: ${errorMsg}`)
+
       this._sendMessage({
-        type: 'validationResult',
-        step: 'storage',
-        success: false,
-        message: `❌ Error: ${errorMsg}`,
+        type: 'detectionComplete',
+        credentials: [],
+        localProviders: [],
+        hasCredentials: false,
+        error: errorMsg,
       })
     }
   }
 
-  private async _testProvider(provider: string) {
-    StatusService.log(`[Onboarding] Testing provider: ${provider}`)
+  /**
+   * Check for running local providers (Ollama, LM Studio)
+   */
+  private async _checkLocalProviders(): Promise<ProviderOption[]> {
+    const available: ProviderOption[] = []
+    const config = vscode.workspace.getConfiguration('aiChangelog')
 
+    // Check Ollama
+    const ollamaHost = config.get<string>('ollamaHost', 'http://localhost:11434')
     try {
-      if (provider === 'ollama') {
-        const config = vscode.workspace.getConfiguration('aiChangelog')
-        const host = config.get<string>('ollamaHost', 'http://localhost:11434')
-
-        try {
-          const response = await fetch(`${host}/api/tags`)
-          if (response.ok) {
-            const data = await response.json()
-            const models = data.models?.map((m: any) => m.name) || []
-            this._sendMessage({
-              type: 'validationResult',
-              step: 'provider',
-              success: true,
-              message: `✅ Ollama is running with ${models.length} model(s)`,
-              data: { models, requiresApiKey: false },
-            })
-          } else {
-            throw new Error(`HTTP ${response.status}`)
-          }
-        } catch (err) {
-          this._sendMessage({
-            type: 'validationResult',
-            step: 'provider',
-            success: false,
-            message: '❌ Ollama is not running. Please start Ollama first.',
-          })
-        }
-        return
-      }
-
-      if (provider === 'lmstudio') {
-        const config = vscode.workspace.getConfiguration('aiChangelog')
-        const host = config.get<string>('lmStudioHost', 'http://localhost:1234')
-
-        try {
-          const response = await fetch(`${host}/v1/models`)
-          if (response.ok) {
-            const data = await response.json()
-            const models = data.data?.map((m: any) => m.id) || []
-            this._sendMessage({
-              type: 'validationResult',
-              step: 'provider',
-              success: true,
-              message: `✅ LM Studio is running with ${models.length} model(s)`,
-              data: { models, requiresApiKey: false },
-            })
-          } else {
-            throw new Error(`HTTP ${response.status}`)
-          }
-        } catch (err) {
-          this._sendMessage({
-            type: 'validationResult',
-            step: 'provider',
-            success: false,
-            message: '❌ LM Studio is not running. Please start LM Studio first.',
-          })
-        }
-        return
-      }
-
-      // Cloud providers need API keys
-      this._sendMessage({
-        type: 'validationResult',
-        step: 'provider',
-        success: true,
-        message: `✅ ${this._getProviderDisplayName(provider)} selected. API key required in next step.`,
-        data: { requiresApiKey: true },
+      const response = await fetch(`${ollamaHost}/api/tags`, {
+        signal: AbortSignal.timeout(2000),
       })
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error)
-      this._sendMessage({
-        type: 'validationResult',
-        step: 'provider',
-        success: false,
-        message: `❌ Error: ${errorMsg}`,
+      if (response.ok) {
+        const data = (await response.json()) as { models?: Array<{ name: string }> }
+        const modelCount = data.models?.length || 0
+        available.push({
+          ...this._providers.find((p) => p.id === 'ollama')!,
+          description: `${modelCount} model${modelCount !== 1 ? 's' : ''} available`,
+        })
+      }
+    } catch {
+      // Ollama not running
+    }
+
+    // Check LM Studio
+    const lmStudioHost = config.get<string>('lmStudioHost', 'http://localhost:1234')
+    try {
+      const response = await fetch(`${lmStudioHost}/v1/models`, {
+        signal: AbortSignal.timeout(2000),
       })
+      if (response.ok) {
+        const data = (await response.json()) as { data?: Array<{ id: string }> }
+        const modelCount = data.data?.length || 0
+        available.push({
+          ...this._providers.find((p) => p.id === 'lmstudio')!,
+          description: `${modelCount} model${modelCount !== 1 ? 's' : ''} available`,
+        })
+      }
+    } catch {
+      // LM Studio not running
+    }
+
+    return available
+  }
+
+  /**
+   * Get description for a credential from status
+   */
+  private _getCredentialDescriptionFromStatus(status: {
+    source?: string
+    sourceLabel?: string
+    authType?: string
+  }): string {
+    const sourceDesc = status.sourceLabel || status.source || 'Unknown'
+
+    if (status.authType === 'oauth_token') {
+      return `OAuth token via ${sourceDesc}, auto-refreshes`
+    }
+
+    return `API key from ${sourceDesc}`
+  }
+
+  /**
+   * Get provider display name
+   */
+  private _getProviderDisplayName(provider: string): string {
+    const displayNames: Record<string, string> = {
+      openai: 'OpenAI',
+      anthropic: 'Anthropic',
+      google: 'Google Gemini',
+      azure: 'Azure OpenAI',
+      bedrock: 'AWS Bedrock',
+      huggingface: 'HuggingFace',
+      ollama: 'Ollama',
+      lmstudio: 'LM Studio',
+    }
+    return displayNames[provider] || provider
+  }
+
+  /**
+   * Handle messages from webview
+   */
+  private async _handleMessage(message: { type: string; [key: string]: unknown }): Promise<void> {
+    switch (message.type) {
+      case 'useCredential':
+        await this._useCredential(message.credentialId as string)
+        break
+
+      case 'useLocalProvider':
+        await this._useLocalProvider(message.provider as string)
+        break
+
+      case 'startOAuth':
+        await this._startOAuth(message.provider as 'google' | 'azure')
+        break
+
+      case 'loginGitHub':
+        await this._loginGitHub()
+        break
+
+      case 'saveApiKey':
+        await this._saveApiKey(
+          message.provider as string,
+          message.apiKey as string,
+          message.storageMode as string,
+          message.extraConfig as Record<string, string> | undefined
+        )
+        break
+
+      case 'testConnection':
+        await this._testConnection()
+        break
+
+      case 'skipSetup':
+        await this._skipSetup()
+        break
+
+      case 'refreshDetection':
+        await this._detectCredentials()
+        break
+
+      case 'getProviders':
+        this._sendMessage({
+          type: 'providers',
+          cloud: this._providers.filter((p) => p.category === 'cloud'),
+          local: this._providers.filter((p) => p.category === 'local'),
+        })
+        break
     }
   }
 
-  private async _testApiKey(provider: string, apiKey: string) {
-    StatusService.log(`[Onboarding] Testing API key for ${provider}`)
+  /**
+   * Use a detected credential
+   */
+  private async _useCredential(credentialId: string): Promise<void> {
+    StatusService.log(`[Onboarding] Using credential: ${credentialId}`)
 
-    if (!apiKey || apiKey.length < 10) {
+    // Parse credential ID without conflating hyphens in provider/source names.
+    const delimiterIndex = credentialId.indexOf('::')
+    if (delimiterIndex === -1) {
+      throw new Error(`Invalid credential ID format: ${credentialId}`)
+    }
+    const provider = credentialId.substring(0, delimiterIndex)
+    const source = credentialId.substring(delimiterIndex + 2)
+
+    const credentialAdapter = this._configManager.getCredentialAdapter()
+    if (!credentialAdapter) {
       this._sendMessage({
-        type: 'validationResult',
-        step: 'apiKey',
-        success: false,
-        message: '❌ API key is too short or empty',
+        type: 'setupError',
+        error: 'Credential adapter not initialized',
       })
       return
     }
 
-    // Show loading state
-    this._sendMessage({
-      type: 'validationResult',
-      step: 'apiKey',
-      success: null,
-      message: '🔄 Testing API connection...',
-    })
-
     try {
-      // Temporarily store the key to test it
-      await this._configManager.storeApiKey(provider, apiKey)
+      // Set the preferred source for this provider
+      await credentialAdapter.setPreferredSource(provider, source)
 
-      // Test connection using the command
-      await vscode.commands.executeCommand('ai-changelog.testConnection')
+      // Set provider in config
+      const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
+      await wsConfig.update('provider', provider, vscode.ConfigurationTarget.Global)
 
-      this._sendMessage({
-        type: 'validationResult',
-        step: 'apiKey',
-        success: true,
-        message: `✅ API key is valid! Connection successful.`,
-      })
+      // Test connection
+      await this._testAndComplete(provider)
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
       this._sendMessage({
-        type: 'validationResult',
-        step: 'apiKey',
-        success: false,
-        message: `❌ Connection failed: ${errorMsg}`,
+        type: 'setupError',
+        error: errorMsg,
       })
     }
   }
 
-  private async _saveConfiguration(config: any) {
-    StatusService.log('[Onboarding] Saving configuration...')
+  /**
+   * Use a local provider (Ollama, LM Studio)
+   */
+  private async _useLocalProvider(provider: string): Promise<void> {
+    StatusService.log(`[Onboarding] Using local provider: ${provider}`)
+
+    try {
+      const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
+      await wsConfig.update('provider', provider, vscode.ConfigurationTarget.Global)
+      await wsConfig.update('storageMode', 'secrets', vscode.ConfigurationTarget.Global)
+
+      await this._testAndComplete(provider)
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error)
+      this._sendMessage({
+        type: 'setupError',
+        error: errorMsg,
+      })
+    }
+  }
+
+  /**
+   * Start OAuth flow for Google or Azure
+   */
+  private async _startOAuth(provider: 'google' | 'azure'): Promise<void> {
+    StatusService.log(`[Onboarding] Starting OAuth for ${provider}`)
+
+    this._sendMessage({ type: 'oauthStarted', provider })
+
+    try {
+      const result = await this._configManager.startOAuthFlow(provider)
+
+      if (result.success) {
+        const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
+        await wsConfig.update('provider', provider, vscode.ConfigurationTarget.Global)
+        await wsConfig.update('storageMode', 'secrets', vscode.ConfigurationTarget.Global)
+
+        await this._testAndComplete(provider)
+      } else {
+        this._sendMessage({
+          type: 'oauthError',
+          provider,
+          error: result.error || 'OAuth authentication failed',
+        })
+      }
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error)
+      this._sendMessage({
+        type: 'oauthError',
+        provider,
+        error: errorMsg,
+      })
+    }
+  }
+
+  /**
+   * Login with GitHub for Copilot access
+   */
+  private async _loginGitHub(): Promise<void> {
+    StatusService.log('[Onboarding] Starting GitHub login for Copilot')
+
+    this._sendMessage({ type: 'githubLoginStarted' })
+
+    try {
+      const success = await this._configManager.loginWithGitHub()
+
+      if (success) {
+        // Check Copilot access
+        const copilotStatus = await this._configManager.checkCopilotAccess()
+
+        if (copilotStatus.hasAccess) {
+          const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
+          await wsConfig.update('provider', 'github-copilot', vscode.ConfigurationTarget.Global)
+          await wsConfig.update('storageMode', 'secrets', vscode.ConfigurationTarget.Global)
+
+          await this._testAndComplete('github-copilot')
+        } else {
+          this._sendMessage({
+            type: 'githubLoginError',
+            error: copilotStatus.error || 'No GitHub Copilot subscription found',
+          })
+        }
+      } else {
+        this._sendMessage({
+          type: 'githubLoginError',
+          error: 'GitHub login failed',
+        })
+      }
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error)
+      this._sendMessage({
+        type: 'githubLoginError',
+        error: errorMsg,
+      })
+    }
+  }
+
+  /**
+   * Save API key and configure provider
+   */
+  private async _saveApiKey(
+    provider: string,
+    apiKey: string,
+    storageMode: string,
+    extraConfig?: Record<string, string>
+  ): Promise<void> {
+    StatusService.log(`[Onboarding] Saving API key for ${provider}`)
+
+    if (!apiKey || apiKey.length < 10) {
+      this._sendMessage({
+        type: 'apiKeyError',
+        error: 'API key is too short or empty',
+      })
+      return
+    }
 
     try {
       const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
 
-      // Save all settings
-      await wsConfig.update('storageMode', config.storageMode, vscode.ConfigurationTarget.Workspace)
-      await wsConfig.update('provider', config.provider, vscode.ConfigurationTarget.Workspace)
+      // Set storage mode
+      await wsConfig.update('storageMode', storageMode, vscode.ConfigurationTarget.Global)
 
-      if (config.model) {
-        await wsConfig.update('model', config.model, vscode.ConfigurationTarget.Workspace)
+      // Store API key
+      if (!['secrets', 'env', 'config', 'keychain'].includes(storageMode)) {
+        throw new Error(`Unsupported credential storage mode: ${storageMode}`)
+      }
+      const credential =
+        provider === 'bedrock'
+          ? {
+              accessKeyId: apiKey,
+              secretAccessKey: extraConfig?.awsSecretAccessKey || '',
+              sessionToken: extraConfig?.awsSessionToken,
+              region: extraConfig?.awsRegion || 'us-east-1',
+            }
+          : apiKey
+      await this._configManager.storeCredential(
+        provider,
+        credential,
+        storageMode as 'secrets' | 'env' | 'config' | 'keychain'
+      )
+
+      // Set provider
+      await wsConfig.update('provider', provider, vscode.ConfigurationTarget.Global)
+
+      // Save extra config (Azure endpoint, deployment name, etc.)
+      if (extraConfig) {
+        for (const [key, value] of Object.entries(extraConfig)) {
+          if (value && !key.startsWith('aws')) {
+            await wsConfig.update(key, value, vscode.ConfigurationTarget.Global)
+          }
+        }
       }
 
-      if (config.temperature !== undefined) {
-        await wsConfig.update('temperature', config.temperature, vscode.ConfigurationTarget.Workspace)
-      }
+      await this._testAndComplete(provider)
+    } catch (error) {
+      const errorMsg = error instanceof Error ? error.message : String(error)
+      this._sendMessage({
+        type: 'apiKeyError',
+        error: errorMsg,
+      })
+    }
+  }
 
-      // Provider-specific settings
-      if (config.azureEndpoint) {
-        await wsConfig.update('azureEndpoint', config.azureEndpoint, vscode.ConfigurationTarget.Workspace)
-      }
-      if (config.azureDeploymentName) {
-        await wsConfig.update('azureDeploymentName', config.azureDeploymentName, vscode.ConfigurationTarget.Workspace)
-      }
-      if (config.ollamaHost) {
-        await wsConfig.update('ollamaHost', config.ollamaHost, vscode.ConfigurationTarget.Workspace)
-      }
-      if (config.lmStudioHost) {
-        await wsConfig.update('lmStudioHost', config.lmStudioHost, vscode.ConfigurationTarget.Workspace)
-      }
+  /**
+   * Test connection and complete setup
+   */
+  private async _testAndComplete(provider: string): Promise<void> {
+    this._sendMessage({ type: 'testingConnection' })
 
-      // Save API key if provided
-      if (config.apiKey) {
-        await this._configManager.storeApiKey(config.provider, config.apiKey)
-      }
-
-      // Mark setup as complete
-      await wsConfig.update('setupCompleted', true, vscode.ConfigurationTarget.Workspace)
-
-      // Reinitialize config manager
+    try {
+      // Reinitialize config manager to pick up new settings
       await this._configManager.initialize()
+
+      // Test connection
+      await vscode.commands.executeCommand('ai-changelog.testConnection')
+
+      // Mark setup as complete globally
+      const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
+      await wsConfig.update('setupCompleted', true, vscode.ConfigurationTarget.Global)
+
       StatusService.updateStatus(this._configManager)
 
       this._sendMessage({
-        type: 'saveComplete',
-        success: true,
-        message: '✅ Setup complete! You can now use AI Changelog Generator.',
+        type: 'setupComplete',
+        provider,
+        providerName: this._getProviderDisplayName(provider),
       })
 
-      StatusService.log('[Onboarding] Configuration saved successfully')
+      StatusService.log(`[Onboarding] Setup complete with ${provider}`)
 
-      // Show success message and close panel after short delay
+      // Close panel after delay
       setTimeout(() => {
-        vscode.window.showInformationMessage(
-          '🎉 AI Changelog Generator is ready to use!',
-          'Generate Commit',
-          'Generate Release'
-        ).then((action) => {
-          if (action === 'Generate Commit') {
-            vscode.commands.executeCommand('ai-changelog.generateCommit')
-          } else if (action === 'Generate Release') {
-            vscode.commands.executeCommand('ai-changelog.generateRelease')
-          }
-        })
+        vscode.window
+          .showInformationMessage(
+            'AI Changelog Generator is ready!',
+            'Generate Commit',
+            'Generate Release'
+          )
+          .then((action) => {
+            if (action === 'Generate Commit') {
+              vscode.commands.executeCommand('ai-changelog.generateCommit')
+            } else if (action === 'Generate Release') {
+              vscode.commands.executeCommand('ai-changelog.generateRelease')
+            }
+          })
 
         this._panel.dispose()
-      }, 2000)
+      }, 1500)
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
       this._sendMessage({
-        type: 'saveComplete',
-        success: false,
-        message: `❌ Failed to save: ${errorMsg}`,
+        type: 'connectionError',
+        error: errorMsg,
       })
-      StatusService.log(`[Onboarding] Save failed: ${errorMsg}`)
     }
   }
 
-  private async _testFullConnection() {
-    StatusService.log('[Onboarding] Testing full connection...')
-
-    this._sendMessage({
-      type: 'connectionTest',
-      status: 'testing',
-      message: '🔄 Testing connection to AI provider...',
-    })
+  /**
+   * Test current connection
+   */
+  private async _testConnection(): Promise<void> {
+    this._sendMessage({ type: 'testingConnection' })
 
     try {
       await vscode.commands.executeCommand('ai-changelog.testConnection')
-
-      this._sendMessage({
-        type: 'connectionTest',
-        status: 'success',
-        message: '✅ Connection successful! Everything is working.',
-      })
+      this._sendMessage({ type: 'connectionSuccess' })
     } catch (error) {
       const errorMsg = error instanceof Error ? error.message : String(error)
       this._sendMessage({
-        type: 'connectionTest',
-        status: 'error',
-        message: `❌ Connection failed: ${errorMsg}`,
+        type: 'connectionError',
+        error: errorMsg,
       })
     }
   }
 
-  private async _skipSetup() {
+  /**
+   * Skip setup
+   */
+  private async _skipSetup(): Promise<void> {
     const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
-    await wsConfig.update('setupCompleted', true, vscode.ConfigurationTarget.Workspace)
+    await wsConfig.update('setupCompleted', true, vscode.ConfigurationTarget.Global)
 
-    vscode.window.showInformationMessage(
-      'Setup skipped. You can configure settings later from the Settings panel.',
-      'Open Settings'
-    ).then((action) => {
-      if (action === 'Open Settings') {
-        vscode.commands.executeCommand('ai-changelog-settings-view.focus')
-      }
-    })
+    vscode.window
+      .showInformationMessage('Setup skipped. Configure settings when ready.', 'Open Settings')
+      .then((action) => {
+        if (action === 'Open Settings') {
+          vscode.commands.executeCommand('ai-changelog-settings-view.focus')
+        }
+      })
 
     this._panel.dispose()
   }
 
-  private async _loadCurrentConfig() {
-    const config = vscode.workspace.getConfiguration('aiChangelog')
-
-    this._sendMessage({
-      type: 'configLoaded',
-      config: {
-        storageMode: config.get<string>('storageMode', 'secrets'),
-        provider: config.get<string>('provider', 'openai'),
-        model: config.get<string>('model', ''),
-        temperature: config.get<number>('temperature', 0.3),
-        azureEndpoint: config.get<string>('azureEndpoint', ''),
-        azureDeploymentName: config.get<string>('azureDeploymentName', ''),
-        ollamaHost: config.get<string>('ollamaHost', 'http://localhost:11434'),
-        lmStudioHost: config.get<string>('lmStudioHost', 'http://localhost:1234'),
-      },
-    })
-  }
-
-  private _getProviderDisplayName(provider: string): string {
-    const names: { [key: string]: string } = {
-      openai: 'OpenAI',
-      anthropic: 'Anthropic (Claude)',
-      google: 'Google (Gemini)',
-      azure: 'Azure OpenAI',
-      bedrock: 'AWS Bedrock',
-      ollama: 'Ollama',
-      lmstudio: 'LM Studio',
-    }
-    return names[provider] || provider
-  }
-
-  private _sendMessage(message: any) {
+  private _sendMessage(message: Record<string, unknown>): void {
     this._panel.webview.postMessage(message)
   }
 
-  public dispose() {
+  public dispose(): void {
     OnboardingPanelProvider.currentPanel = undefined
 
     this._panel.dispose()
@@ -445,302 +688,276 @@ export class OnboardingPanelProvider {
     }
   }
 
-  private _getHtmlForWebview(webview: vscode.Webview): string {
+  private _getHtmlForWebview(): string {
+    const nonce = getNonce()
+    const cspSource = this._panel.webview.cspSource
+
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${cspSource} https://microsoft.github.io;">
   <title>AI Changelog Setup</title>
   <style>
+    @font-face {
+      font-family: 'codicon';
+      src: url('https://microsoft.github.io/vscode-codicons/dist/codicon.ttf') format('truetype');
+    }
+
     * {
       margin: 0;
       padding: 0;
       box-sizing: border-box;
     }
 
+    .codicon {
+      font-family: 'codicon';
+      font-size: inherit;
+      display: inline-block;
+      text-decoration: none;
+      text-rendering: auto;
+      text-align: center;
+      -webkit-font-smoothing: antialiased;
+    }
+    .codicon-robot:before { content: '\\ea99'; }
+    .codicon-lightbulb:before { content: '\\ea61'; }
+    .codicon-sparkle:before { content: '\\eb56'; }
+    .codicon-cloud:before { content: '\\ebaa'; }
+    .codicon-github:before { content: '\\ea84'; }
+    .codicon-heart:before { content: '\\ea87'; }
+    .codicon-hubot:before { content: '\\ea94'; }
+    .codicon-vm:before { content: '\\ea7a'; }
+    .codicon-lock:before { content: '\\ea75'; }
+    .codicon-key:before { content: '\\ea73'; }
+    .codicon-server:before { content: '\\eb19'; }
+
     body {
       font-family: var(--vscode-font-family);
-      font-size: var(--vscode-font-size);
+      font-size: 13px;
       color: var(--vscode-foreground);
       background: var(--vscode-editor-background);
       padding: 0;
       overflow-x: hidden;
+      line-height: 1.5;
     }
 
     .container {
-      max-width: 700px;
+      max-width: 640px;
       margin: 0 auto;
-      padding: 40px 20px;
+      padding: 32px 24px;
     }
 
+    /* Header */
     .header {
       text-align: center;
-      margin-bottom: 48px;
+      margin-bottom: 40px;
     }
 
     .header h1 {
       font-size: 32px;
       font-weight: 600;
       margin-bottom: 12px;
-      background: linear-gradient(135deg, var(--vscode-textLink-foreground), var(--vscode-textLink-activeForeground));
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
+      letter-spacing: -0.5px;
     }
 
     .header p {
       color: var(--vscode-descriptionForeground);
-      font-size: 14px;
+      font-size: 15px;
+      line-height: 1.6;
     }
 
-    .progress-bar {
-      display: flex;
-      justify-content: space-between;
-      margin-bottom: 48px;
-      position: relative;
-    }
-
-    .progress-bar::before {
-      content: '';
-      position: absolute;
-      top: 18px;
-      left: 0;
-      right: 0;
-      height: 2px;
-      background: var(--vscode-input-border);
-      z-index: 0;
-    }
-
-    .progress-fill {
-      position: absolute;
-      top: 18px;
-      left: 0;
-      height: 2px;
-      background: var(--vscode-textLink-foreground);
-      z-index: 1;
-      transition: width 0.3s ease;
-    }
-
-    .step-indicator {
-      width: 36px;
-      height: 36px;
-      border-radius: 50%;
-      background: var(--vscode-input-background);
-      border: 2px solid var(--vscode-input-border);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-weight: 600;
-      font-size: 14px;
-      z-index: 2;
-      position: relative;
-      transition: all 0.3s ease;
-    }
-
-    .step-indicator.active {
-      background: var(--vscode-textLink-foreground);
-      border-color: var(--vscode-textLink-foreground);
-      color: white;
-    }
-
-    .step-indicator.completed {
-      background: var(--vscode-testing-iconPassed);
-      border-color: var(--vscode-testing-iconPassed);
-      color: white;
-    }
-
-    .step-indicator.completed::after {
-      content: '✓';
-    }
-
-    .step {
+    /* Views */
+    .view {
       display: none;
-      animation: fadeIn 0.3s ease;
+      animation: fadeIn 0.25s ease;
     }
 
-    .step.active {
+    .view.active {
       display: block;
     }
 
     @keyframes fadeIn {
-      from { opacity: 0; transform: translateY(10px); }
+      from { opacity: 0; transform: translateY(8px); }
       to { opacity: 1; transform: translateY(0); }
     }
 
-    .step-title {
-      font-size: 24px;
-      font-weight: 600;
-      margin-bottom: 8px;
+    /* Loading state */
+    .loading {
+      text-align: center;
+      padding: 60px 20px;
     }
 
-    .step-description {
+    .spinner {
+      width: 40px;
+      height: 40px;
+      border: 3px solid var(--vscode-input-border);
+      border-top-color: var(--vscode-textLink-foreground);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin: 0 auto 20px;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .loading-text {
       color: var(--vscode-descriptionForeground);
-      margin-bottom: 32px;
-      font-size: 13px;
-      line-height: 1.6;
-    }
-
-    .option-group {
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      margin-bottom: 24px;
-    }
-
-    .option {
-      padding: 16px;
-      border: 2px solid var(--vscode-input-border);
-      border-radius: 8px;
-      cursor: pointer;
-      transition: all 0.2s ease;
-      background: var(--vscode-input-background);
-    }
-
-    .option:hover {
-      border-color: var(--vscode-textLink-foreground);
-      background: var(--vscode-list-hoverBackground);
-    }
-
-    .option.selected {
-      border-color: var(--vscode-textLink-foreground);
-      background: var(--vscode-list-activeSelectionBackground);
-    }
-
-    .option-header {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 8px;
-    }
-
-    .option-icon {
-      font-size: 24px;
-    }
-
-    .option-title {
-      font-weight: 600;
       font-size: 14px;
     }
 
-    .option-badge {
-      margin-left: auto;
-      padding: 2px 8px;
-      border-radius: 12px;
-      font-size: 10px;
+    /* Section titles */
+    .section-title {
+      font-size: 20px;
       font-weight: 600;
-      text-transform: uppercase;
+      margin-bottom: 20px;
+      letter-spacing: -0.3px;
     }
 
-    .option-badge.recommended {
+    .section-subtitle {
+      color: var(--vscode-descriptionForeground);
+      font-size: 14px;
+      margin-bottom: 24px;
+      line-height: 1.6;
+    }
+
+    /* Credential/Option cards */
+    .card-group {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    .provider-card {
+      padding: 18px 20px;
+      margin-bottom: 12px;
+      border: 1px solid var(--vscode-panel-border);
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
+      background: var(--vscode-input-background);
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .provider-card:hover {
+      border-color: var(--vscode-focusBorder);
+      box-shadow: 0 2px 4px 0 rgba(0, 0, 0, 0.08);
+      transform: translateY(-1px);
+    }
+
+    .provider-card.selected {
+      border-color: var(--vscode-focusBorder);
+      background: var(--vscode-editor-background);
+      box-shadow: 0 2px 6px 0 rgba(0, 0, 0, 0.12);
+    }
+
+    .card-icon {
+      font-size: 24px;
+      flex-shrink: 0;
+    }
+
+    .card-content {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .card-title {
+      font-weight: 600;
+      font-size: 13px;
+      margin-bottom: 2px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .card-description {
+      color: var(--vscode-descriptionForeground);
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .badge {
+      padding: 2px 6px;
+      border-radius: 10px;
+      font-size: 9px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+    }
+
+    .badge.recommended {
       background: rgba(22, 163, 74, 0.2);
       color: var(--vscode-terminal-ansiGreen);
     }
 
-    .option-badge.local {
+    .badge.oauth {
       background: rgba(59, 130, 246, 0.2);
       color: var(--vscode-terminal-ansiBlue);
     }
 
-    .option-description {
+    .badge.local {
+      background: rgba(168, 85, 247, 0.2);
+      color: var(--vscode-terminal-ansiMagenta);
+    }
+
+    /* Divider */
+    .divider {
+      display: flex;
+      align-items: center;
+      margin: 24px 0;
       color: var(--vscode-descriptionForeground);
       font-size: 12px;
-      line-height: 1.5;
     }
 
-    .form-group {
-      margin-bottom: 20px;
+    .divider::before,
+    .divider::after {
+      content: '';
+      flex: 1;
+      height: 1px;
+      background: var(--vscode-panel-border);
     }
 
-    label {
-      display: block;
-      margin-bottom: 8px;
+    .divider span {
+      padding: 0 16px;
+    }
+
+    /* Action links */
+    .action-link {
+      color: var(--vscode-textLink-foreground);
+      cursor: pointer;
       font-size: 13px;
-      font-weight: 500;
-      color: var(--vscode-foreground);
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
 
-    input, select {
-      width: 100%;
-      padding: 10px 12px;
-      background: var(--vscode-input-background);
-      color: var(--vscode-input-foreground);
-      border: 1px solid var(--vscode-input-border);
-      border-radius: 4px;
-      font-family: inherit;
-      font-size: inherit;
+    .action-link:hover {
+      text-decoration: underline;
     }
 
-    input[type="password"] {
-      font-family: monospace;
-    }
-
-    input:focus, select:focus {
-      outline: 1px solid var(--vscode-focusBorder);
-      border-color: var(--vscode-focusBorder);
-    }
-
-    .input-hint {
-      margin-top: 6px;
-      font-size: 11px;
-      color: var(--vscode-descriptionForeground);
-      font-style: italic;
-    }
-
-    .validation-message {
-      margin-top: 12px;
-      padding: 12px;
-      border-radius: 4px;
-      font-size: 13px;
-      display: none;
-      animation: slideDown 0.2s ease;
-    }
-
-    @keyframes slideDown {
-      from { opacity: 0; transform: translateY(-5px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    .validation-message.show {
-      display: block;
-    }
-
-    .validation-message.success {
-      background: rgba(22, 163, 74, 0.15);
-      color: var(--vscode-terminal-ansiGreen);
-      border: 1px solid rgba(22, 163, 74, 0.3);
-    }
-
-    .validation-message.error {
-      background: rgba(239, 68, 68, 0.15);
-      color: var(--vscode-errorForeground);
-      border: 1px solid rgba(239, 68, 68, 0.3);
-    }
-
-    .validation-message.loading {
-      background: rgba(59, 130, 246, 0.15);
-      color: var(--vscode-terminal-ansiBlue);
-      border: 1px solid rgba(59, 130, 246, 0.3);
-    }
-
-    .button-group {
+    /* Buttons */
+    .btn-row {
       display: flex;
-      gap: 12px;
-      margin-top: 32px;
-      padding-top: 24px;
-      border-top: 1px solid var(--vscode-panel-border);
+      gap: 10px;
+      margin-top: 24px;
     }
 
     button {
-      flex: 1;
-      padding: 12px 24px;
+      padding: 10px 20px;
       border: none;
       border-radius: 4px;
       font-family: inherit;
       font-size: 13px;
       font-weight: 500;
       cursor: pointer;
-      transition: all 0.2s ease;
+      transition: all 0.15s ease;
     }
 
     button:disabled {
@@ -751,6 +968,7 @@ export class OnboardingPanelProvider {
     .btn-primary {
       background: var(--vscode-button-background);
       color: var(--vscode-button-foreground);
+      flex: 1;
     }
 
     .btn-primary:hover:not(:disabled) {
@@ -769,596 +987,787 @@ export class OnboardingPanelProvider {
     .btn-text {
       background: transparent;
       color: var(--vscode-textLink-foreground);
-      border: 1px solid var(--vscode-input-border);
+      padding: 10px 12px;
     }
 
     .btn-text:hover:not(:disabled) {
       background: var(--vscode-list-hoverBackground);
     }
 
-    .test-button {
-      margin-top: 12px;
-      width: auto;
-      padding: 8px 20px;
-      background: var(--vscode-button-secondaryBackground);
-      color: var(--vscode-button-secondaryForeground);
+    /* Form elements */
+    .form-group {
+      margin-bottom: 16px;
     }
 
-    .summary-section {
+    label {
+      display: block;
+      margin-bottom: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--vscode-foreground);
+    }
+
+    input[type="text"],
+    input[type="password"],
+    select {
+      width: 100%;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-family: inherit;
+      color: var(--vscode-input-foreground);
       background: var(--vscode-input-background);
       border: 1px solid var(--vscode-input-border);
+      border-radius: 6px;
+      transition: all 150ms cubic-bezier(0.4, 0, 0.2, 1);
+    }
+
+    input:focus,
+    select:focus {
+      outline: none;
+      border-color: var(--vscode-focusBorder);
+      box-shadow: 0 0 0 2px rgba(0, 122, 204, 0.1);
+    }
+
+    .input-hint {
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+    }
+
+    /* Status messages */
+    .status-message {
+      padding: 12px 16px;
+      border-radius: 6px;
+      font-size: 13px;
+      margin-top: 16px;
+      display: none;
+      animation: slideIn 0.2s ease;
+    }
+
+    @keyframes slideIn {
+      from { opacity: 0; transform: translateY(-4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .status-message.show {
+      display: block;
+    }
+
+    .status-message.success {
+      background: rgba(22, 163, 74, 0.15);
+      color: var(--vscode-terminal-ansiGreen);
+      border: 1px solid rgba(22, 163, 74, 0.3);
+    }
+
+    .status-message.error {
+      background: rgba(239, 68, 68, 0.15);
+      color: var(--vscode-errorForeground);
+      border: 1px solid rgba(239, 68, 68, 0.3);
+    }
+
+    .status-message.loading {
+      background: rgba(59, 130, 246, 0.15);
+      color: var(--vscode-terminal-ansiBlue);
+      border: 1px solid rgba(59, 130, 246, 0.3);
+    }
+
+    /* Empty state */
+    .empty-state {
+      text-align: center;
+      padding: 32px 20px;
+      background: var(--vscode-input-background);
+      border: 1px dashed var(--vscode-input-border);
       border-radius: 8px;
-      padding: 20px;
       margin-bottom: 24px;
     }
 
-    .summary-item {
-      display: flex;
-      justify-content: space-between;
-      padding: 12px 0;
-      border-bottom: 1px solid var(--vscode-panel-border);
+    .empty-state-icon {
+      font-size: 40px;
+      margin-bottom: 12px;
     }
 
-    .summary-item:last-child {
-      border-bottom: none;
+    .empty-state-title {
+      font-weight: 600;
+      font-size: 14px;
+      margin-bottom: 6px;
     }
 
-    .summary-label {
+    .empty-state-text {
       color: var(--vscode-descriptionForeground);
-      font-size: 13px;
+      font-size: 12px;
     }
 
-    .summary-value {
-      font-weight: 500;
-      font-size: 13px;
+    /* Provider grid (for manual selection) */
+    .provider-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    .provider-grid .card {
+      flex-direction: column;
+      align-items: flex-start;
+      padding: 14px;
+    }
+
+    .provider-grid .card-icon {
+      margin-bottom: 8px;
+    }
+
+    .provider-grid .card-content {
+      width: 100%;
+    }
+
+    /* Category header */
+    .category-header {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      color: var(--vscode-descriptionForeground);
+      margin: 20px 0 10px;
+    }
+
+    .category-header:first-child {
+      margin-top: 0;
+    }
+
+    /* Success view */
+    .success-view {
+      text-align: center;
+      padding: 40px 20px;
     }
 
     .success-icon {
-      font-size: 64px;
-      text-align: center;
-      margin-bottom: 24px;
+      font-size: 56px;
+      margin-bottom: 16px;
     }
 
-    .azure-fields, .ollama-fields, .lmstudio-fields {
-      display: none;
-      margin-top: 20px;
-      padding-top: 20px;
-      border-top: 1px solid var(--vscode-panel-border);
+    .success-title {
+      font-size: 22px;
+      font-weight: 600;
+      margin-bottom: 8px;
     }
 
-    .azure-fields.show, .ollama-fields.show, .lmstudio-fields.show {
-      display: block;
+    .success-text {
+      color: var(--vscode-descriptionForeground);
+      font-size: 14px;
+    }
+
+    /* Back link */
+    .back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--vscode-textLink-foreground);
+      font-size: 13px;
+      cursor: pointer;
+      margin-bottom: 20px;
+    }
+
+    .back-link:hover {
+      text-decoration: underline;
+    }
+
+    /* Storage option inline */
+    .storage-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .storage-row label {
+      margin: 0;
+      flex-shrink: 0;
+    }
+
+    .storage-row select {
+      flex: 1;
     }
   </style>
 </head>
 <body>
   <div class="container">
     <div class="header">
-      <h1>🚀 Welcome to AI Changelog Generator</h1>
-      <p>Let's get you set up in just a few steps</p>
+      <h1>AI Changelog Generator</h1>
+      <p>Let's get you set up</p>
     </div>
 
-    <div class="progress-bar">
-      <div class="progress-fill" id="progressFill"></div>
-      <div class="step-indicator" data-step="1">1</div>
-      <div class="step-indicator" data-step="2">2</div>
-      <div class="step-indicator" data-step="3">3</div>
-      <div class="step-indicator" data-step="4">4</div>
+    <!-- Loading View -->
+    <div class="view active" id="loadingView">
+      <div class="loading">
+        <div class="spinner"></div>
+        <div class="loading-text">Scanning for existing credentials...</div>
+      </div>
     </div>
 
-    <!-- Step 1: Storage Mode -->
-    <div class="step active" data-step="1">
-      <h2 class="step-title">Choose Storage Method</h2>
-      <p class="step-description">
-        Select how you want to store your AI provider API keys. We recommend secure storage for best security.
+    <!-- Discovery View (credentials found) -->
+    <div class="view" id="discoveryView">
+      <h2 class="section-title">We Found Existing Credentials</h2>
+      <p class="section-subtitle">
+        Select a credential source to use, or configure a different provider.
       </p>
 
-      <div class="option-group">
-        <div class="option" data-value="secrets" onclick="selectStorage('secrets')">
-          <div class="option-header">
-            <span class="option-icon">🔒</span>
-            <span class="option-title">Secure Storage</span>
-            <span class="option-badge recommended">Recommended</span>
-          </div>
-          <p class="option-description">
-            API keys are encrypted and stored in VSCode's secure storage (keychain/credential manager)
-          </p>
-        </div>
+      <div class="card-group" id="credentialCards"></div>
 
-        <div class="option" data-value="env" onclick="selectStorage('env')">
-          <div class="option-header">
-            <span class="option-icon">📄</span>
-            <span class="option-title">Environment File</span>
-          </div>
-          <p class="option-description">
-            Store API keys in a .env.local file (add to .gitignore to avoid committing)
-          </p>
-        </div>
-
-        <div class="option" data-value="settings" onclick="selectStorage('settings')">
-          <div class="option-header">
-            <span class="option-icon">⚙️</span>
-            <span class="option-title">Settings File</span>
-          </div>
-          <p class="option-description">
-            Store in VSCode settings.json (not secure - keys stored in plain text)
-          </p>
-        </div>
+      <div id="localProviderSection" style="display: none;">
+        <p class="category-header">Local AI (Running)</p>
+        <div class="card-group" id="localProviderCards"></div>
       </div>
 
-      <div id="storage-validation" class="validation-message"></div>
+      <div class="divider"><span>or</span></div>
 
-      <div class="button-group">
-        <button class="btn-text" onclick="skipSetup()">Skip Setup</button>
-        <button class="btn-primary" id="storageNext" disabled onclick="nextStep()">Continue →</button>
+      <div class="action-link" onclick="showManualSetup()">
+        Configure a different provider...
+      </div>
+
+      <div class="btn-row">
+        <button class="btn-text" onclick="skipSetup()">Skip for now</button>
       </div>
     </div>
 
-    <!-- Step 2: Provider Selection -->
-    <div class="step" data-step="2">
-      <h2 class="step-title">Select AI Provider</h2>
-      <p class="step-description">
-        Choose which AI service you want to use for analyzing your code changes.
-      </p>
-
-      <div class="option-group">
-        <div class="option" data-value="openai" onclick="selectProvider('openai')">
-          <div class="option-header">
-            <span class="option-icon">🤖</span>
-            <span class="option-title">OpenAI</span>
-            <span class="option-badge recommended">Popular</span>
-          </div>
-          <p class="option-description">GPT-4 and other OpenAI models</p>
-        </div>
-
-        <div class="option" data-value="anthropic" onclick="selectProvider('anthropic')">
-          <div class="option-header">
-            <span class="option-icon">🧠</span>
-            <span class="option-title">Anthropic Claude</span>
-          </div>
-          <p class="option-description">Claude 3 models for detailed analysis</p>
-        </div>
-
-        <div class="option" data-value="google" onclick="selectProvider('google')">
-          <div class="option-header">
-            <span class="option-icon">✨</span>
-            <span class="option-title">Google Gemini</span>
-          </div>
-          <p class="option-description">Gemini models with large context windows</p>
-        </div>
-
-        <div class="option" data-value="azure" onclick="selectProvider('azure')">
-          <div class="option-header">
-            <span class="option-icon">☁️</span>
-            <span class="option-title">Azure OpenAI</span>
-          </div>
-          <p class="option-description">Enterprise OpenAI deployment on Azure</p>
-        </div>
-
-        <div class="option" data-value="ollama" onclick="selectProvider('ollama')">
-          <div class="option-header">
-            <span class="option-icon">🦙</span>
-            <span class="option-title">Ollama</span>
-            <span class="option-badge local">Local</span>
-          </div>
-          <p class="option-description">Run models locally on your machine</p>
-        </div>
-
-        <div class="option" data-value="lmstudio" onclick="selectProvider('lmstudio')">
-          <div class="option-header">
-            <span class="option-icon">💻</span>
-            <span class="option-title">LM Studio</span>
-            <span class="option-badge local">Local</span>
-          </div>
-          <p class="option-description">Local inference with LM Studio</p>
+    <!-- No Credentials View -->
+    <div class="view" id="noCredentialsView">
+      <div class="empty-state">
+        <div class="empty-state-icon">&#128269;</div>
+        <div class="empty-state-title">No Credentials Detected</div>
+        <div class="empty-state-text">
+          We didn't find any existing AI credentials on your system.
         </div>
       </div>
 
-      <div id="provider-validation" class="validation-message"></div>
+      <h2 class="section-title">How would you like to authenticate?</h2>
 
-      <div class="button-group">
-        <button class="btn-secondary" onclick="previousStep()">← Back</button>
-        <button class="btn-primary" id="providerNext" disabled onclick="nextStep()">Continue →</button>
+      <div class="card-group">
+        <div class="card" onclick="showOAuthOptions()">
+          <div class="card-icon">&#128273;</div>
+          <div class="card-content">
+            <div class="card-title">
+              Sign In with OAuth
+              <span class="badge recommended">Recommended</span>
+            </div>
+            <div class="card-description">Sign in with Google or Azure AD - no API key needed</div>
+          </div>
+        </div>
+
+        <div class="card" onclick="showApiKeySetup()">
+          <div class="card-icon">&#128274;</div>
+          <div class="card-content">
+            <div class="card-title">Enter API Key</div>
+            <div class="card-description">Use an API key for any supported provider</div>
+          </div>
+        </div>
+
+        <div class="card" onclick="showLocalProviders()">
+          <div class="card-icon">&#129433;</div>
+          <div class="card-content">
+            <div class="card-title">
+              Local AI
+              <span class="badge local">Free</span>
+            </div>
+            <div class="card-description">Use Ollama or LM Studio - runs on your machine</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="btn-row">
+        <button class="btn-text" onclick="skipSetup()">Skip for now</button>
       </div>
     </div>
 
-    <!-- Step 3: API Configuration -->
-    <div class="step" data-step="3">
-      <h2 class="step-title">Configure API Access</h2>
-      <p class="step-description" id="apiStepDescription">
-        Enter your API key to connect to the selected provider.
+    <!-- OAuth Options View -->
+    <div class="view" id="oauthView">
+      <div class="back-link" onclick="goBack()">&#8592; Back</div>
+
+      <h2 class="section-title">Sign In with OAuth</h2>
+      <p class="section-subtitle">
+        Choose a provider to sign in with. Your credentials will be stored securely.
       </p>
 
-      <div class="form-group" id="apiKeyGroup">
-        <label for="apiKey">API Key</label>
-        <input type="password" id="apiKey" placeholder="sk-..." />
-        <p class="input-hint">Your API key will be stored securely</p>
-        <button class="test-button" onclick="testApiKey()">🔌 Test Connection</button>
+      <div class="card-group">
+        <div class="card" onclick="startOAuth('google')">
+          <div class="card-icon">&#10024;</div>
+          <div class="card-content">
+            <div class="card-title">Google Gemini</div>
+            <div class="card-description">Sign in with your Google account</div>
+          </div>
+        </div>
+
+        <div class="card" onclick="loginGitHub()">
+          <div class="card-icon">&#128025;</div>
+          <div class="card-content">
+            <div class="card-title">
+              GitHub Copilot
+              <span class="badge oauth">Uses VS Code Auth</span>
+            </div>
+            <div class="card-description">Use your existing GitHub Copilot subscription</div>
+          </div>
+        </div>
+
+        <div class="card" onclick="startOAuth('azure')">
+          <div class="card-icon">&#9729;</div>
+          <div class="card-content">
+            <div class="card-title">Azure AD</div>
+            <div class="card-description">Sign in with your Azure Active Directory account</div>
+          </div>
+        </div>
+      </div>
+
+      <div id="oauthStatus" class="status"></div>
+    </div>
+
+    <!-- API Key Setup View -->
+    <div class="view" id="apiKeyView">
+      <div class="back-link" onclick="goBack()">&#8592; Back</div>
+
+      <h2 class="section-title">Enter Provider Credentials</h2>
+      <p class="section-subtitle">
+        Select a provider and enter your API key.
+      </p>
+
+      <div class="form-group">
+        <label for="providerSelect">Provider</label>
+        <select id="providerSelect" onchange="onProviderChange()">
+          <option value="">Select a provider...</option>
+          <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic (Claude)</option>
+          <option value="google">Google Gemini</option>
+          <option value="azure">Azure OpenAI</option>
+          <option value="bedrock">AWS Bedrock</option>
+          <option value="huggingface">Hugging Face</option>
+        </select>
       </div>
 
       <div class="form-group">
-        <label for="model">Model (Optional)</label>
-        <input type="text" id="model" placeholder="Leave empty for provider default" />
-        <p class="input-hint">e.g., gpt-4-turbo, claude-3-5-sonnet-20241022</p>
+        <label for="apiKeyInput">API Key</label>
+        <input type="password" id="apiKeyInput" placeholder="Enter your API key..." />
       </div>
 
-      <!-- Azure-specific fields -->
-      <div class="azure-fields" id="azureFields">
+      <div id="azureFields" style="display: none;">
         <div class="form-group">
-          <label for="azureEndpoint">Azure Endpoint *</label>
+          <label for="azureEndpoint">Azure Endpoint</label>
           <input type="text" id="azureEndpoint" placeholder="https://your-resource.openai.azure.com" />
         </div>
         <div class="form-group">
-          <label for="azureDeployment">Deployment Name *</label>
+          <label for="azureDeployment">Deployment Name</label>
           <input type="text" id="azureDeployment" placeholder="gpt-4" />
         </div>
       </div>
 
-      <!-- Ollama-specific fields -->
-      <div class="ollama-fields" id="ollamaFields">
+      <div id="bedrockFields" style="display: none;">
         <div class="form-group">
-          <label for="ollamaHost">Ollama Host</label>
-          <input type="text" id="ollamaHost" value="http://localhost:11434" />
+          <label for="awsSecretAccessKey">AWS Secret Access Key</label>
+          <input type="password" id="awsSecretAccessKey" placeholder="Enter the secret access key" />
+        </div>
+        <div class="form-group">
+          <label for="awsSessionToken">AWS Session Token (temporary credentials only)</label>
+          <input type="password" id="awsSessionToken" placeholder="Optional" />
+        </div>
+        <div class="form-group">
+          <label for="awsRegion">AWS Region</label>
+          <input type="text" id="awsRegion" value="us-east-1" />
         </div>
       </div>
 
-      <!-- LM Studio-specific fields -->
-      <div class="lmstudio-fields" id="lmstudioFields">
-        <div class="form-group">
-          <label for="lmstudioHost">LM Studio Host</label>
-          <input type="text" id="lmstudioHost" value="http://localhost:1234" />
-        </div>
+      <div class="storage-row">
+        <label>Store in:</label>
+        <select id="storageSelect">
+          <option value="secrets">Secure Storage (Recommended)</option>
+          <option value="env">Environment File (.env.local)</option>
+          <option value="keychain">OS Keychain</option>
+          <option value="config">Encrypted Config File</option>
+        </select>
       </div>
 
-      <div id="apiKey-validation" class="validation-message"></div>
+      <div id="apiKeyStatus" class="status"></div>
 
-      <div class="button-group">
-        <button class="btn-secondary" onclick="previousStep()">← Back</button>
-        <button class="btn-primary" id="apiNext" onclick="nextStep()">Continue →</button>
+      <div class="btn-row">
+        <button class="btn-primary" onclick="saveApiKey()" id="saveApiKeyBtn" disabled>
+          Save & Continue
+        </button>
       </div>
     </div>
 
-    <!-- Step 4: Review & Complete -->
-    <div class="step" data-step="4">
-      <h2 class="step-title">Review Configuration</h2>
-      <p class="step-description">
-        Everything looks good! Review your settings and complete the setup.
+    <!-- Local Providers View -->
+    <div class="view" id="localView">
+      <div class="back-link" onclick="goBack()">&#8592; Back</div>
+
+      <h2 class="section-title">Local AI Providers</h2>
+      <p class="section-subtitle">
+        Use AI models running on your machine. No API key or internet required.
       </p>
 
-      <div class="summary-section">
-        <div class="summary-item">
-          <span class="summary-label">Storage Method:</span>
-          <span class="summary-value" id="summaryStorage">-</span>
+      <div class="card-group">
+        <div class="card" onclick="useLocalProvider('ollama')">
+          <div class="card-icon">&#129433;</div>
+          <div class="card-content">
+            <div class="card-title">Ollama</div>
+            <div class="card-description">Run Llama 3.3, DeepSeek-R1, Gemma 3, and more</div>
+          </div>
         </div>
-        <div class="summary-item">
-          <span class="summary-label">AI Provider:</span>
-          <span class="summary-value" id="summaryProvider">-</span>
-        </div>
-        <div class="summary-item">
-          <span class="summary-label">Model:</span>
-          <span class="summary-value" id="summaryModel">Default</span>
-        </div>
-        <div class="summary-item">
-          <span class="summary-label">API Key:</span>
-          <span class="summary-value" id="summaryApiKey">Configured ✓</span>
+
+        <div class="card" onclick="useLocalProvider('lmstudio')">
+          <div class="card-icon">&#128187;</div>
+          <div class="card-content">
+            <div class="card-title">LM Studio</div>
+            <div class="card-description">Load any GGUF model with a visual interface</div>
+          </div>
         </div>
       </div>
 
-      <button class="test-button" onclick="testFullConnection()" style="width: 100%; margin-bottom: 20px;">
-        🔌 Test Full Connection
-      </button>
+      <div id="localStatus" class="status"></div>
+    </div>
 
-      <div id="connection-validation" class="validation-message"></div>
+    <!-- Manual Provider Selection View -->
+    <div class="view" id="manualView">
+      <div class="back-link" onclick="goBack()">&#8592; Back</div>
 
-      <div class="button-group">
-        <button class="btn-secondary" onclick="previousStep()">← Back</button>
-        <button class="btn-primary" onclick="completeSetup()">🎉 Complete Setup</button>
+      <h2 class="section-title">Choose AI Provider</h2>
+
+      <p class="category-header">Cloud Providers</p>
+      <div class="provider-grid" id="cloudProviders"></div>
+
+      <p class="category-header">Local Providers (Free, Private)</p>
+      <div class="provider-grid" id="localProviderGrid"></div>
+    </div>
+
+    <!-- Success View -->
+    <div class="view" id="successView">
+      <div class="success-view">
+        <div class="success-icon">&#9989;</div>
+        <div class="success-title">You're All Set!</div>
+        <div class="success-text" id="successText">
+          Connected to OpenAI. You can now generate commit messages and changelogs.
+        </div>
       </div>
     </div>
   </div>
 
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
 
-    let currentStep = 1;
-    let config = {
-      storageMode: '',
-      provider: '',
-      apiKey: '',
-      model: '',
-      azureEndpoint: '',
-      azureDeploymentName: '',
-      ollamaHost: 'http://localhost:11434',
-      lmStudioHost: 'http://localhost:1234',
-      temperature: 0.3
-    };
+    let currentView = 'loadingView';
+    let previousView = null;
+    let detectedCredentials = [];
+    let localProviders = [];
 
-    // Load existing config
-    vscode.postMessage({ type: 'loadCurrentConfig' });
+    function showView(viewId) {
+      previousView = currentView;
+      currentView = viewId;
 
-    function updateProgress() {
-      const progress = ((currentStep - 1) / 3) * 100;
-      document.getElementById('progressFill').style.width = progress + '%';
-
-      document.querySelectorAll('.step-indicator').forEach((indicator, index) => {
-        indicator.classList.remove('active', 'completed');
-        if (index + 1 < currentStep) {
-          indicator.classList.add('completed');
-        } else if (index + 1 === currentStep) {
-          indicator.classList.add('active');
-        }
-      });
-
-      document.querySelectorAll('.step').forEach((step, index) => {
-        step.classList.remove('active');
-        if (index + 1 === currentStep) {
-          step.classList.add('active');
-        }
-      });
+      document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+      document.getElementById(viewId).classList.add('active');
     }
 
-    function selectStorage(mode) {
-      config.storageMode = mode;
-
-      document.querySelectorAll('[data-step="1"] .option').forEach(opt => {
-        opt.classList.remove('selected');
-      });
-      document.querySelector(\`[data-step="1"] .option[data-value="\${mode}"]\`).classList.add('selected');
-
-      document.getElementById('storageNext').disabled = false;
-
-      // Test the storage mode
-      vscode.postMessage({ type: 'testStorageMode', mode });
-    }
-
-    function selectProvider(provider) {
-      config.provider = provider;
-
-      document.querySelectorAll('[data-step="2"] .option').forEach(opt => {
-        opt.classList.remove('selected');
-      });
-      document.querySelector(\`[data-step="2"] .option[data-value="\${provider}"]\`).classList.add('selected');
-
-      document.getElementById('providerNext').disabled = false;
-
-      // Show/hide provider-specific fields
-      document.getElementById('azureFields').classList.toggle('show', provider === 'azure');
-      document.getElementById('ollamaFields').classList.toggle('show', provider === 'ollama');
-      document.getElementById('lmstudioFields').classList.toggle('show', provider === 'lmstudio');
-
-      // Update API step description
-      const needsKey = !['ollama', 'lmstudio'].includes(provider);
-      document.getElementById('apiStepDescription').textContent = needsKey
-        ? 'Enter your API key to connect to the selected provider.'
-        : 'Configure connection settings for your local provider.';
-
-      document.getElementById('apiKeyGroup').style.display = needsKey ? 'block' : 'none';
-
-      // Test the provider
-      vscode.postMessage({ type: 'testProvider', provider });
-    }
-
-    function testApiKey() {
-      const apiKey = document.getElementById('apiKey').value;
-      if (!apiKey) {
-        showValidation('apiKey', 'error', '❌ Please enter an API key');
-        return;
-      }
-
-      config.apiKey = apiKey;
-      vscode.postMessage({
-        type: 'testApiKey',
-        provider: config.provider,
-        apiKey: apiKey
-      });
-    }
-
-    function testFullConnection() {
-      vscode.postMessage({ type: 'testFullConnection' });
-    }
-
-    function nextStep() {
-      if (currentStep === 3) {
-        // Capture all form values before moving to review
-        config.apiKey = document.getElementById('apiKey').value;
-        config.model = document.getElementById('model').value;
-
-        if (config.provider === 'azure') {
-          config.azureEndpoint = document.getElementById('azureEndpoint').value;
-          config.azureDeploymentName = document.getElementById('azureDeployment').value;
-        } else if (config.provider === 'ollama') {
-          config.ollamaHost = document.getElementById('ollamaHost').value;
-        } else if (config.provider === 'lmstudio') {
-          config.lmStudioHost = document.getElementById('lmstudioHost').value;
-        }
-
-        updateSummary();
-      }
-
-      currentStep++;
-      updateProgress();
-    }
-
-    function previousStep() {
-      currentStep--;
-      updateProgress();
-    }
-
-    function updateSummary() {
-      const storageNames = {
-        secrets: '🔒 Secure Storage',
-        env: '📄 Environment File',
-        settings: '⚙️ Settings File'
-      };
-
-      const providerNames = {
-        openai: '🤖 OpenAI',
-        anthropic: '🧠 Anthropic Claude',
-        google: '✨ Google Gemini',
-        azure: '☁️ Azure OpenAI',
-        bedrock: '🚀 AWS Bedrock',
-        ollama: '🦙 Ollama',
-        lmstudio: '💻 LM Studio'
-      };
-
-      document.getElementById('summaryStorage').textContent = storageNames[config.storageMode] || config.storageMode;
-      document.getElementById('summaryProvider').textContent = providerNames[config.provider] || config.provider;
-      document.getElementById('summaryModel').textContent = config.model || 'Default';
-
-      const hasKey = config.apiKey || ['ollama', 'lmstudio'].includes(config.provider);
-      document.getElementById('summaryApiKey').textContent = hasKey ? 'Configured ✓' : 'Not configured';
-    }
-
-    function completeSetup() {
-      vscode.postMessage({
-        type: 'saveConfiguration',
-        config: config
-      });
-    }
-
-    function skipSetup() {
-      if (confirm('Are you sure you want to skip setup? You can configure settings later.')) {
-        vscode.postMessage({ type: 'skipSetup' });
+    function goBack() {
+      if (previousView) {
+        showView(previousView);
       }
     }
 
-    function showValidation(step, type, message) {
-      const validationEl = document.getElementById(step + '-validation');
-      if (!validationEl) return;
-
-      validationEl.className = 'validation-message show ' + type;
-      validationEl.textContent = message;
-
-      if (type === 'success' || type === 'error') {
-        setTimeout(() => {
-          validationEl.classList.remove('show');
-        }, 5000);
-      }
-    }
-
-    // Handle messages from extension
+    // Message handlers
     window.addEventListener('message', event => {
-      const message = event.data;
+      const msg = event.data;
 
-      switch (message.type) {
-        case 'validationResult':
-          const feedbackType = message.success === true ? 'success' :
-                             message.success === false ? 'error' :
-                             message.success === null ? 'loading' : 'error';
-          showValidation(message.step, feedbackType, message.message);
-
-          // Enable next button on successful validation
-          if (message.success === true && message.step === 'storage') {
-            document.getElementById('storageNext').disabled = false;
-          }
-          if (message.success === true && message.step === 'provider') {
-            document.getElementById('providerNext').disabled = false;
-          }
+      switch (msg.type) {
+        case 'detectionStarted':
+          showView('loadingView');
           break;
 
-        case 'connectionTest':
-          if (message.status === 'testing') {
-            showValidation('connection', 'loading', message.message);
-          } else if (message.status === 'success') {
-            showValidation('connection', 'success', message.message);
+        case 'detectionComplete':
+          detectedCredentials = msg.credentials || [];
+          localProviders = msg.localProviders || [];
+
+          if (msg.hasCredentials) {
+            renderCredentials();
+            showView('discoveryView');
           } else {
-            showValidation('connection', 'error', message.message);
+            showView('noCredentialsView');
           }
           break;
 
-        case 'saveComplete':
-          if (message.success) {
-            showValidation('connection', 'success', message.message);
-          } else {
-            showValidation('connection', 'error', message.message);
-          }
+        case 'oauthStarted':
+          showStatus('oauthStatus', 'loading', 'Opening browser for authentication...');
           break;
 
-        case 'configLoaded':
-          // Pre-fill form with existing config if available
-          if (message.config) {
-            config = { ...config, ...message.config };
-
-            if (config.storageMode) {
-              const storageOption = document.querySelector(\`[data-step="1"] .option[data-value="\${config.storageMode}"]\`);
-              if (storageOption) storageOption.classList.add('selected');
-            }
-
-            if (config.provider) {
-              const providerOption = document.querySelector(\`[data-step="2"] .option[data-value="\${config.provider}"]\`);
-              if (providerOption) providerOption.classList.add('selected');
-            }
-
-            document.getElementById('model').value = config.model || '';
-            document.getElementById('azureEndpoint').value = config.azureEndpoint || '';
-            document.getElementById('azureDeployment').value = config.azureDeploymentName || '';
-            document.getElementById('ollamaHost').value = config.ollamaHost || 'http://localhost:11434';
-            document.getElementById('lmstudioHost').value = config.lmStudioHost || 'http://localhost:1234';
-          }
+        case 'oauthError':
+          showStatus('oauthStatus', 'error', msg.error);
           break;
 
-        case 'envDetected':
-          // Auto-fill form with detected .env values
-          if (message.envVars) {
-            const env = message.envVars;
+        case 'githubLoginStarted':
+          showStatus('oauthStatus', 'loading', 'Authenticating with GitHub...');
+          break;
 
-            // Set provider based on AI_PROVIDER env var
-            if (env.AI_PROVIDER) {
-              config.provider = env.AI_PROVIDER;
-              const providerOption = document.querySelector(\`[data-step="2"] .option[data-value="\${env.AI_PROVIDER}"]\`);
-              if (providerOption) {
-                providerOption.classList.add('selected');
-                document.getElementById('providerNext').disabled = false;
-              }
-            }
+        case 'githubLoginError':
+          showStatus('oauthStatus', 'error', msg.error);
+          break;
 
-            // Auto-fill API keys based on detected provider
-            if (env.OPENAI_API_KEY && (config.provider === 'openai' || !config.provider)) {
-              document.getElementById('apiKey').value = env.OPENAI_API_KEY;
-              config.apiKey = env.OPENAI_API_KEY;
-            }
-            if (env.ANTHROPIC_API_KEY && config.provider === 'anthropic') {
-              document.getElementById('apiKey').value = env.ANTHROPIC_API_KEY;
-              config.apiKey = env.ANTHROPIC_API_KEY;
-            }
-            if (env.AZURE_OPENAI_KEY && config.provider === 'azure') {
-              document.getElementById('apiKey').value = env.AZURE_OPENAI_KEY;
-              config.apiKey = env.AZURE_OPENAI_KEY;
-            }
-            if (env.GOOGLE_API_KEY && config.provider === 'google') {
-              document.getElementById('apiKey').value = env.GOOGLE_API_KEY;
-              config.apiKey = env.GOOGLE_API_KEY;
-            }
+        case 'testingConnection':
+          showStatus('apiKeyStatus', 'loading', 'Testing connection...');
+          showStatus('localStatus', 'loading', 'Testing connection...');
+          showStatus('oauthStatus', 'loading', 'Testing connection...');
+          break;
 
-            // Auto-fill Azure config
-            if (env.AZURE_OPENAI_ENDPOINT) {
-              document.getElementById('azureEndpoint').value = env.AZURE_OPENAI_ENDPOINT;
-              config.azureEndpoint = env.AZURE_OPENAI_ENDPOINT;
-            }
-            if (env.AZURE_OPENAI_DEPLOYMENT_NAME) {
-              document.getElementById('azureDeployment').value = env.AZURE_OPENAI_DEPLOYMENT_NAME;
-              config.azureDeploymentName = env.AZURE_OPENAI_DEPLOYMENT_NAME;
-            }
+        case 'connectionError':
+          showStatus('apiKeyStatus', 'error', msg.error);
+          showStatus('localStatus', 'error', msg.error);
+          showStatus('oauthStatus', 'error', msg.error);
+          break;
 
-            // Auto-fill Ollama host
-            if (env.OLLAMA_HOST) {
-              document.getElementById('ollamaHost').value = env.OLLAMA_HOST;
-              config.ollamaHost = env.OLLAMA_HOST;
-            }
+        case 'apiKeyError':
+          showStatus('apiKeyStatus', 'error', msg.error);
+          break;
 
-            // Auto-fill LM Studio
-            if (env.LMSTUDIO_BASE_URL) {
-              document.getElementById('lmstudioHost').value = env.LMSTUDIO_BASE_URL;
-              config.lmStudioHost = env.LMSTUDIO_BASE_URL;
-            }
+        case 'setupError':
+          showStatus('apiKeyStatus', 'error', msg.error);
+          showStatus('localStatus', 'error', msg.error);
+          showStatus('oauthStatus', 'error', msg.error);
+          break;
 
-            showValidation('storage', 'success', '\u2705 Configuration loaded from .env.local');
-          }
+        case 'setupComplete':
+          document.getElementById('successText').textContent =
+            'Connected to ' + msg.providerName + '. You can now generate commit messages and changelogs.';
+          showView('successView');
+          break;
+
+        case 'providers':
+          renderProviderGrid(msg.cloud, msg.local);
           break;
       }
     });
 
-    updateProgress();
+    function renderCredentials() {
+      const container = document.getElementById('credentialCards');
+      container.innerHTML = '';
+
+      for (const cred of detectedCredentials) {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.onclick = () => useCredential(cred.id);
+
+        const badges = [];
+        if (cred.isRecommended) {
+          badges.push('<span class="badge recommended">Recommended</span>');
+        }
+        if (cred.authType === 'oauth_token') {
+          badges.push('<span class="badge oauth">OAuth</span>');
+        }
+
+        card.innerHTML = \`
+          <div class="card-icon">\${getProviderIcon(cred.provider)}</div>
+          <div class="card-content">
+            <div class="card-title">
+              \${cred.providerDisplayName}
+              \${badges.join('')}
+            </div>
+            <div class="card-description">\${cred.description}</div>
+          </div>
+        \`;
+
+        container.appendChild(card);
+      }
+
+      // Render local providers if any
+      if (localProviders.length > 0) {
+        document.getElementById('localProviderSection').style.display = 'block';
+        const localContainer = document.getElementById('localProviderCards');
+        localContainer.innerHTML = '';
+
+        for (const provider of localProviders) {
+          const card = document.createElement('div');
+          card.className = 'card';
+          card.onclick = () => useLocalProvider(provider.id);
+
+          card.innerHTML = \`
+            <div class="card-icon">\${provider.icon}</div>
+            <div class="card-content">
+              <div class="card-title">
+                \${provider.name}
+                <span class="badge local">Local</span>
+              </div>
+              <div class="card-description">\${provider.description}</div>
+            </div>
+          \`;
+
+          localContainer.appendChild(card);
+        }
+      }
+    }
+
+    function renderProviderGrid(cloud, local) {
+      const cloudContainer = document.getElementById('cloudProviders');
+      const localContainer = document.getElementById('localProviderGrid');
+
+      cloudContainer.innerHTML = '';
+      localContainer.innerHTML = '';
+
+      for (const p of cloud) {
+        const card = createProviderCard(p);
+        cloudContainer.appendChild(card);
+      }
+
+      for (const p of local) {
+        const card = createProviderCard(p);
+        localContainer.appendChild(card);
+      }
+    }
+
+    function createProviderCard(provider) {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.onclick = () => selectProvider(provider);
+
+      card.innerHTML = \`
+        <div class="card-icon">\${provider.icon}</div>
+        <div class="card-content">
+          <div class="card-title">\${provider.name}</div>
+          <div class="card-description">\${provider.description}</div>
+        </div>
+      \`;
+
+      return card;
+    }
+
+    function getProviderIcon(provider) {
+      const icons = {
+        'openai': '&#129302;',
+        'anthropic': '&#129504;',
+        'google': '&#10024;',
+        'azure': '&#9729;',
+        'github-copilot': '&#128025;',
+        'huggingface': '&#129303;',
+        'ollama': '&#129433;',
+        'lmstudio': '&#128187;',
+        'bedrock': '&#128640;',
+        'vertex': '&#128202;'
+      };
+      return icons[provider] || '&#129302;';
+    }
+
+    function useCredential(credentialId) {
+      vscode.postMessage({ type: 'useCredential', credentialId });
+    }
+
+    function useLocalProvider(provider) {
+      vscode.postMessage({ type: 'useLocalProvider', provider });
+    }
+
+    function showManualSetup() {
+      vscode.postMessage({ type: 'getProviders' });
+      showView('manualView');
+    }
+
+    function showOAuthOptions() {
+      showView('oauthView');
+    }
+
+    function showApiKeySetup() {
+      showView('apiKeyView');
+    }
+
+    function showLocalProviders() {
+      showView('localView');
+    }
+
+    function selectProvider(provider) {
+      if (provider.category === 'local') {
+        useLocalProvider(provider.id);
+      } else if (provider.supportsOAuth && provider.id !== 'huggingface') {
+        if (provider.id === 'github-copilot') {
+          loginGitHub();
+        } else {
+          startOAuth(provider.id);
+        }
+      } else {
+        document.getElementById('providerSelect').value = provider.id;
+        onProviderChange();
+        showView('apiKeyView');
+      }
+    }
+
+    function startOAuth(provider) {
+      vscode.postMessage({ type: 'startOAuth', provider });
+    }
+
+    function loginGitHub() {
+      vscode.postMessage({ type: 'loginGitHub' });
+    }
+
+    function onProviderChange() {
+      const provider = document.getElementById('providerSelect').value;
+      document.getElementById('azureFields').style.display =
+        provider === 'azure' ? 'block' : 'none';
+      document.getElementById('bedrockFields').style.display =
+        provider === 'bedrock' ? 'block' : 'none';
+      document.querySelector('label[for="apiKeyInput"]').textContent =
+        provider === 'bedrock' ? 'AWS Access Key ID' : 'API Key';
+
+      updateSaveButton();
+    }
+
+    function updateSaveButton() {
+      const provider = document.getElementById('providerSelect').value;
+      const apiKey = document.getElementById('apiKeyInput').value;
+
+      let canSave = provider && apiKey && apiKey.length >= 10;
+
+      if (provider === 'azure') {
+        const endpoint = document.getElementById('azureEndpoint').value;
+        const deployment = document.getElementById('azureDeployment').value;
+        canSave = canSave && endpoint && deployment;
+      } else if (provider === 'bedrock') {
+        const secretAccessKey = document.getElementById('awsSecretAccessKey').value;
+        const region = document.getElementById('awsRegion').value;
+        canSave = /^(AKIA|ASIA)[A-Z0-9]{16}$/.test(apiKey) && secretAccessKey && region;
+      }
+
+      document.getElementById('saveApiKeyBtn').disabled = !canSave;
+    }
+
+    // Add input listeners
+    document.getElementById('apiKeyInput').addEventListener('input', updateSaveButton);
+    document.getElementById('azureEndpoint').addEventListener('input', updateSaveButton);
+    document.getElementById('azureDeployment').addEventListener('input', updateSaveButton);
+    document.getElementById('awsSecretAccessKey').addEventListener('input', updateSaveButton);
+    document.getElementById('awsRegion').addEventListener('input', updateSaveButton);
+
+    function saveApiKey() {
+      const provider = document.getElementById('providerSelect').value;
+      const apiKey = document.getElementById('apiKeyInput').value;
+      const storageMode = document.getElementById('storageSelect').value;
+
+      const extraConfig = {};
+      if (provider === 'azure') {
+        extraConfig.azureEndpoint = document.getElementById('azureEndpoint').value;
+        extraConfig.azureDeploymentName = document.getElementById('azureDeployment').value;
+      } else if (provider === 'bedrock') {
+        extraConfig.awsSecretAccessKey = document.getElementById('awsSecretAccessKey').value;
+        extraConfig.awsSessionToken = document.getElementById('awsSessionToken').value;
+        extraConfig.awsRegion = document.getElementById('awsRegion').value;
+      }
+
+      vscode.postMessage({
+        type: 'saveApiKey',
+        provider,
+        apiKey,
+        storageMode,
+        extraConfig
+      });
+    }
+
+    function skipSetup() {
+      vscode.postMessage({ type: 'skipSetup' });
+    }
+
+    function showStatus(elementId, type, message) {
+      const el = document.getElementById(elementId);
+      if (!el) return;
+
+      el.className = 'status show ' + type;
+      el.textContent = message;
+    }
   </script>
 </body>
 </html>`

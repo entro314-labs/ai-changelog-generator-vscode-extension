@@ -35,7 +35,7 @@ declare module '@entro314labs/ai-changelog-generator/src/domains/git/commit-tagg
 
 declare module '@entro314labs/ai-changelog-generator/src/application/services/application.service.js' {
   export class ApplicationService {
-    constructor(options: { configManager: any; cwd: string })
+    constructor(options: { config?: Record<string, any>; configManager?: any; cwd: string })
     generateCommitMessage(): Promise<{
       success: boolean
       suggestions?: string[]
@@ -81,5 +81,110 @@ declare module '@entro314labs/ai-changelog-generator/src/infrastructure/provider
     constructor(config: any)
     getProvider(): any
     isProviderAvailable(providerName: string): boolean
+  }
+}
+
+declare module '@entro314labs/ai-changelog-generator' {
+  export interface CommitMessageResult {
+    message: string
+    /** True when strictValidation is on and the final message failed validation. */
+    blocked?: boolean
+    blockedReason?: string
+    suggestedType: {
+      type: string
+      scope?: string
+      confidence: number
+    }
+    branchAnalysis?: {
+      branch: string
+      ticket?: string
+      description?: string
+    }
+    validation?: {
+      score: number
+      errors: string[]
+      warnings: string[]
+      suggestions: string[]
+    }
+    stagedFiles?: Array<{
+      status: string
+      path?: string
+      filePath?: string
+      diff?: string
+      additions?: number
+      deletions?: number
+      [key: string]: any
+    }>
+  }
+
+  export interface ChangelogResult {
+    changelog: string
+    insights?: Record<string, any>
+    analyzedCommits?: any[]
+    workingDirAnalysis?: any
+  }
+
+  export interface AnalysisResult {
+    changes?: Array<{
+      file?: string
+      path?: string
+      filePath?: string
+      type?: string
+      status?: string
+      category?: string
+      importance?: string
+      additions?: number
+      deletions?: number
+      diff?: string
+      [key: string]: any
+    }>
+    commits?: any[]
+    summary?: string
+    [key: string]: any
+  }
+
+  export class AIChangelogGenerator {
+    constructor(options?: {
+      repositoryPath?: string
+      configPath?: string
+      silent?: boolean
+      analysisMode?: string
+      modelOverride?: string
+      dryRun?: boolean
+      config?: Record<string, any>
+    })
+    generateChangelog(
+      version?: string | null,
+      since?: string | null,
+      options?: {
+        format?: string
+        template?: string
+        analysisMode?: string
+        includeAttribution?: boolean
+        includeAIAnalysis?: boolean
+        outputFile?: string
+        dryRun?: boolean
+      }
+    ): Promise<ChangelogResult>
+    generateCommitMessage(options?: {
+      enableValidation?: boolean
+      strictValidation?: boolean
+    }): Promise<CommitMessageResult>
+    analyzeRepository(config?: any): Promise<AnalysisResult>
+    analyzeCurrentChanges(): Promise<AnalysisResult>
+    analyzeRecentCommits(
+      limit?: number,
+      config?: { since?: string; author?: string; tagRange?: string; includeAIAnalysis?: boolean }
+    ): Promise<AnalysisResult>
+    analyzeBranches(config?: any): Promise<AnalysisResult>
+    analyzeComprehensive(config?: any): Promise<AnalysisResult>
+    healthCheck(): Promise<any>
+    validateProvider(providerName: string): Promise<{ success: boolean; error?: string }>
+    validateAllProviders(): Promise<Record<string, { success: boolean; error?: string }>>
+    switchProvider(providerName: string): Promise<{
+      success: boolean
+      provider?: string
+      error?: string
+    }>
   }
 }

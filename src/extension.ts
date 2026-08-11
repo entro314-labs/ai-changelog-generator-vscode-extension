@@ -1,14 +1,14 @@
 import * as vscode from 'vscode'
-import { CommitSidebarProvider } from './views/CommitSidebarProvider'
-import { ReleaseSidebarProvider } from './views/ReleaseSidebarProvider'
-import { SettingsPanelProvider } from './views/SettingsPanelProvider'
-import { OnboardingPanelProvider } from './views/OnboardingPanelProvider'
-import { ExtensionConfigurationManager } from './services/ExtensionConfigurationManager'
-import { EnvFileService } from './services/EnvFileService'
-import { StatusService } from './services/StatusService'
-import { configureProviderCommand } from './commands/configureProvider'
-import { setupWizard } from './commands/setupWizard'
-import { testConnection } from './commands/testConnection'
+import { CommitSidebarProvider } from './views/CommitSidebarProvider.js'
+import { ReleaseSidebarProvider } from './views/ReleaseSidebarProvider.js'
+import { SettingsPanelProvider } from './views/SettingsPanelProvider.js'
+import { OnboardingPanelProvider } from './views/OnboardingPanelProvider.js'
+import { ExtensionConfigurationManager } from './services/ExtensionConfigurationManager.js'
+import { StatusService } from './services/StatusService.js'
+import { configureProviderCommand } from './commands/configureProvider.js'
+import { testConnection } from './commands/testConnection.js'
+import { ExtensionCredentialAdapter } from './services/ExtensionCredentialAdapter.js'
+import { CredentialPrecedencePanel } from './services/ui/CredentialPrecedencePanel.js'
 
 export async function activate(context: vscode.ExtensionContext) {
   console.log('AI Changelog Generator extension is activating...')
@@ -18,8 +18,17 @@ export async function activate(context: vscode.ExtensionContext) {
     StatusService.initialize(context)
     StatusService.log('Extension activation started')
 
-    // Initialize configuration manager
-    const configManager = new ExtensionConfigurationManager(context.secrets)
+    // Initialize credential adapter (new unified system)
+    const credentialAdapter = new ExtensionCredentialAdapter(context)
+    await credentialAdapter.initialize()
+    StatusService.log('Credential adapter initialized')
+
+    // Initialize configuration manager with the credential adapter
+    const configManager = new ExtensionConfigurationManager(
+      context.secrets,
+      context,
+      credentialAdapter
+    )
 
     // Check if setup is complete
     const setupComplete = configManager.isSetupComplete()
@@ -39,35 +48,6 @@ export async function activate(context: vscode.ExtensionContext) {
 
       // Update status bar
       StatusService.updateStatus(configManager)
-
-      // Auto-detect environment variables if enabled
-      const wsConfig = vscode.workspace.getConfiguration('aiChangelog')
-      const autoDetect = wsConfig.get<boolean>('autoDetectEnv', true)
-      const storageMode = configManager.getStorageMode()
-
-      if (autoDetect && storageMode !== 'env') {
-        const hasEnvVars = await EnvFileService.hasEnvVars()
-        if (hasEnvVars) {
-          StatusService.log('Env vars detected, asking user...')
-          const useEnv = await vscode.window.showInformationMessage(
-            '🔍 Detected API keys in .env files. Would you like to use them?',
-            'Use .env',
-            'Keep Current',
-            "Don't Ask Again"
-          )
-
-          if (useEnv === 'Use .env') {
-            StatusService.log('Switching to .env storage mode')
-            await wsConfig.update('storageMode', 'env', vscode.ConfigurationTarget.Workspace)
-            await configManager.initialize() // Reload with env vars
-            StatusService.updateStatus(configManager)
-            vscode.window.showInformationMessage('✅ Now using API keys from .env file')
-          } else if (useEnv === "Don't Ask Again") {
-            StatusService.log('User disabled auto-detect')
-            await wsConfig.update('autoDetectEnv', false, vscode.ConfigurationTarget.Workspace)
-          }
-        }
-      }
     }
 
     console.log('Configuration manager initialized')
@@ -76,10 +56,7 @@ export async function activate(context: vscode.ExtensionContext) {
     // Register Settings Panel Provider
     const settingsProvider = new SettingsPanelProvider(context.extensionUri, configManager)
     context.subscriptions.push(
-      vscode.window.registerWebviewViewProvider(
-        SettingsPanelProvider.viewType,
-        settingsProvider
-      )
+      vscode.window.registerWebviewViewProvider(SettingsPanelProvider.viewType, settingsProvider)
     )
     StatusService.log('Settings panel provider registered')
 
@@ -87,6 +64,13 @@ export async function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(
       vscode.commands.registerCommand('ai-changelog.setup', async () => {
         StatusService.log('Setup command invoked - opening onboarding panel')
+        OnboardingPanelProvider.createOrShow(context.extensionUri, configManager)
+      })
+    )
+
+    context.subscriptions.push(
+      vscode.commands.registerCommand('ai-changelog.showOnboarding', async () => {
+        StatusService.log('Show onboarding command invoked')
         OnboardingPanelProvider.createOrShow(context.extensionUri, configManager)
       })
     )
@@ -113,24 +97,40 @@ export async function activate(context: vscode.ExtensionContext) {
     )
 
     context.subscriptions.push(
+      vscode.commands.registerCommand('ai-changelog.configure', () => {
+        StatusService.log('Configure provider command invoked')
+        configureProviderCommand(configManager)
+      })
+    )
+
+    context.subscriptions.push(
       vscode.commands.registerCommand('ai-changelog.detectEnv', async () => {
-        StatusService.log('Detect env command invoked')
-        const envVars = await EnvFileService.detectEnvironmentVariables()
-        if (Object.keys(envVars).length === 0) {
-          vscode.window.showInformationMessage('No API keys found in .env files')
-          StatusService.log('No env vars found')
+        StatusService.log('Detect environment command invoked')
+        await configManager.initialize()
+        const providers = configManager.getAvailableProviders()
+        if (providers.length === 0) {
+          vscode.window.showInformationMessage(
+            'No provider credentials detected from current environment settings.'
+          )
         } else {
-          const keys = Object.keys(envVars).join(', ')
-          vscode.window.showInformationMessage(`Found keys: ${keys}`)
-          StatusService.log(`Found env vars: ${keys}`)
+          vscode.window.showInformationMessage(
+            `Detected providers from environment/config sources: ${providers.join(', ')}`
+          )
         }
       })
     )
 
     context.subscriptions.push(
-      vscode.commands.registerCommand('ai-changelog.configure', () => {
-        StatusService.log('Configure provider command invoked')
-        configureProviderCommand(configManager)
+      vscode.commands.registerCommand('ai-changelog.showEnvDiagnostics', async () => {
+        StatusService.log('Show environment diagnostics command invoked')
+        await StatusService.showEnvironmentDiagnostics(configManager)
+      })
+    )
+
+    context.subscriptions.push(
+      vscode.commands.registerCommand('aiChangelog.openCredentialPanel', async () => {
+        StatusService.log('Open credential panel command invoked')
+        await CredentialPrecedencePanel.createOrShow(context, credentialAdapter)
       })
     )
 
@@ -142,48 +142,32 @@ export async function activate(context: vscode.ExtensionContext) {
 
           // Reinitialize config manager
           await configManager.initialize()
+          configManager.syncToConfigFile()
 
           // Update status bar
           StatusService.updateStatus(configManager)
 
           // Validate provider changes
           if (e.affectsConfiguration('aiChangelog.provider')) {
-            const provider = vscode.workspace.getConfiguration('aiChangelog').get<string>('provider')
+            const provider = vscode.workspace
+              .getConfiguration('aiChangelog')
+              .get<string>('provider')
             StatusService.log(`Provider changed to: ${provider}`)
 
-            const hasKey = await configManager.hasApiKey(provider || 'openai')
-            if (!hasKey && provider !== 'ollama' && provider !== 'lmstudio') {
-              vscode.window.showWarningMessage(
-                `⚠️ Provider changed to ${provider} but no API key is configured.`,
-                'Open Settings'
-              ).then((action) => {
-                if (action === 'Open Settings') {
-                  vscode.commands.executeCommand('ai-changelog-settings-view.focus')
-                }
-              })
-            } else {
-              vscode.window.showInformationMessage(`✅ Provider set to ${provider}`)
-            }
-          }
-
-          // Validate storage mode changes
-          if (e.affectsConfiguration('aiChangelog.storageMode')) {
-            const mode = vscode.workspace.getConfiguration('aiChangelog').get<string>('storageMode')
-            StatusService.log(`Storage mode changed to: ${mode}`)
-
-            if (mode === 'env') {
-              const envVars = await EnvFileService.detectEnvironmentVariables()
-              if (Object.keys(envVars).length === 0) {
-                vscode.window.showWarningMessage(
-                  '⚠️ Storage mode set to .env but no .env file found. Create .env.local in workspace root.'
+            const hasCredential = await configManager.hasCredential(provider || 'openai')
+            if (!hasCredential && provider !== 'ollama' && provider !== 'lmstudio') {
+              vscode.window
+                .showWarningMessage(
+                  `⚠️ Provider changed to ${provider} but no credential is configured.`,
+                  'Open Settings'
                 )
-              } else {
-                vscode.window.showInformationMessage(
-                  `✅ Found ${Object.keys(envVars).length} API key(s) in .env file`
-                )
-              }
+                .then((action) => {
+                  if (action === 'Open Settings') {
+                    vscode.commands.executeCommand('ai-changelog-settings-view.focus')
+                  }
+                })
             } else {
-              vscode.window.showInformationMessage(`✅ Storage mode set to ${mode}`)
+              vscode.window.showInformationMessage(`✓ Provider set to ${provider}`)
             }
           }
 
@@ -251,9 +235,7 @@ export async function activate(context: vscode.ExtensionContext) {
     const errorMessage = error instanceof Error ? error.message : String(error)
     console.error('Failed to activate AI Changelog Generator extension:', errorMessage)
     StatusService.log(`✗ Extension activation failed: ${errorMessage}`)
-    vscode.window.showErrorMessage(
-      `AI Changelog Generator failed to activate: ${errorMessage}`
-    )
+    vscode.window.showErrorMessage(`AI Changelog Generator failed to activate: ${errorMessage}`)
   }
 }
 
