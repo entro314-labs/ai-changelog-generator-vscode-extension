@@ -16,18 +16,24 @@ src/**
 tsconfig.json
 setup.sh
 *.sh
+esbuild.ts
+pnpm-lock.yaml
+pnpm-workspace.yaml
+.oxfmtrc.json
+.oxlintrc.json
 
-# Documentation (keep some, remove dev docs)
-DEVELOPMENT.md
-IMPLEMENTATION_SUMMARY.md
-MIGRATION_CHECKLIST.md
+# Package only current user documentation. Versioned implementation notes and
+# old UI guides remain in the repository but are not shipped as current help.
+docs/**
+!docs/ENVIRONMENT_VARIABLES.md
+!docs/EXAMPLES.md
 
 # Git
 .git
 .gitignore
 .gitattributes
 
-# Node - Keep dependencies but exclude dev dependencies
+# Node
 node_modules/**/test/**
 node_modules/**/tests/**
 node_modules/**/*.md

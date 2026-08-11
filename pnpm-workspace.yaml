@@ -1,0 +1,10 @@
+packages: []
+
+allowBuilds:
+  '@entro314labs/ai-changelog-generator': true
+  '@google/genai': true
+  '@vscode/vsce-sign': true
+  esbuild: true
+  keytar: true
+  protobufjs: true
+minimumReleaseAge: 0

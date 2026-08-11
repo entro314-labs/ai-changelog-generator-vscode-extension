@@ -6,13 +6,14 @@
     "lib": ["ES2024", "DOM"],
     "sourceMap": true,
     "rootDir": "src",
-    "strict": false,
-    "allowJs": true,
+    "strict": true,
+    "allowJs": false,
     "checkJs": false,
     "skipLibCheck": true,
     "moduleResolution": "NodeNext",
     "resolveJsonModule": true,
-    "esModuleInterop": true
+    "esModuleInterop": true,
+    "types": ["node", "vscode"]
   },
-  "exclude": ["node_modules", ".vscode-test", "out", "esbuild.js"]
+  "exclude": ["node_modules", ".vscode-test", "out", "esbuild.ts"]
 }

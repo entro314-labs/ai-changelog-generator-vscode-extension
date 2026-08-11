@@ -1,22 +1,78 @@
 {
   "name": "ai-changelog-generator-extension",
   "displayName": "AI Changelog Generator",
+  "version": "2.0.0",
   "description": "AI-powered changelog generator and commit assistant",
-  "version": "0.4.0",
-  "publisher": "entro314labs",
-  "icon": "icon.png",
-  "engines": {
-    "vscode": "^1.108.0",
-    "node": ">=22.21.1"
-  },
   "categories": [
-    "SCM Providers",
-    "Other"
+    "Machine Learning",
+    "SCM Providers"
   ],
-  "activationEvents": [
-    "onStartupFinished"
+  "keywords": [
+    "ai",
+    "anthropic",
+    "automation",
+    "changelog",
+    "claude",
+    "commit",
+    "commit-message",
+    "conventional-commits",
+    "git",
+    "openai",
+    "release",
+    "release-notes",
+    "scm",
+    "semantic-versioning",
+    "version-control"
   ],
-  "main": "./out/extension.js",
+  "homepage": "https://github.com/entro314-labs/ai-changelog-generator-vscode#readme",
+  "bugs": {
+    "url": "https://github.com/entro314-labs/ai-changelog-generator-vscode/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/entro314-labs/ai-changelog-generator-vscode"
+  },
+  "qna": "marketplace",
+  "publisher": "entro314labs",
+  "type": "module",
+  "main": "./out/extension.cjs",
+  "scripts": {
+    "vscode:prepublish": "pnpm run package",
+    "compile": "pnpm run check-types && pnpm exec tsx esbuild.ts",
+    "watch": "npm-run-all -p watch:*",
+    "watch:esbuild": "pnpm exec tsx esbuild.ts --watch",
+    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
+    "package": "pnpm run check-types && pnpm exec tsx esbuild.ts --production",
+    "package:vsix": "pnpm vsce package --no-dependencies",
+    "check-types": "tsc --noEmit",
+    "lint": "pnpm exec oxlint . --ignore-pattern node_modules --ignore-pattern out --ignore-pattern dist",
+    "lint:fix": "pnpm exec oxlint . --fix --fix-suggestions --ignore-pattern node_modules --ignore-pattern out --ignore-pattern dist",
+    "lint:fix-unsafe": "pnpm exec oxlint . --fix --fix-suggestions --fix-dangerously --deny-warnings --ignore-pattern node_modules --ignore-pattern out --ignore-pattern dist",
+    "format": "pnpm exec oxfmt --write .",
+    "format:check": "pnpm exec oxfmt --check .",
+    "check": "pnpm run lint && pnpm run format:check && pnpm run check-types",
+    "prepublishOnly": "pnpm run check && pnpm run test",
+    "pretest": "pnpm run compile",
+    "test": "pnpm run package:vsix && bash ./test-package.sh"
+  },
+  "dependencies": {
+    "@entro314labs/ai-changelog-generator": "^4.2.2"
+  },
+  "devDependencies": {
+    "@types/glob": "^9.0.0",
+    "@types/node": "26.2.0",
+    "@types/vscode": "^1.90.0",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "next",
+    "esbuild": "^0.28.2",
+    "glob": "^13.0.6",
+    "npm-run-all": "^4.1.5",
+    "oxfmt": "^0.63.0",
+    "oxlint": "^1.78.0",
+    "tsx": "^4.23.12",
+    "typescript": "^7.0.2"
+  },
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -30,22 +86,123 @@
     "views": {
       "ai-changelog-sidebar": [
         {
-          "id": "ai-changelog-settings-view",
-          "name": "⚙️ Settings",
-          "type": "webview"
-        },
-        {
           "id": "ai-changelog-commit-view",
           "name": "Commit Assistant",
-          "type": "webview"
+          "type": "webview",
+          "icon": "$(git-commit)"
         },
         {
           "id": "ai-changelog-release-view",
           "name": "Release Manager",
-          "type": "webview"
+          "type": "webview",
+          "icon": "$(rocket)"
+        },
+        {
+          "id": "ai-changelog-settings-view",
+          "name": "Settings",
+          "type": "webview",
+          "icon": "$(gear)"
         }
       ]
     },
+    "menus": {
+      "scm/title": [
+        {
+          "command": "ai-changelog.generateCommit",
+          "when": "scmProvider == git",
+          "group": "navigation"
+        }
+      ],
+      "scm/resourceGroup/context": [
+        {
+          "command": "ai-changelog.generateCommit",
+          "when": "scmProvider == git && scmResourceGroup == workingTree",
+          "group": "inline"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "ai-changelog.generateCommit",
+          "when": "gitOpenRepositoryCount > 0"
+        },
+        {
+          "command": "ai-changelog.generateRelease",
+          "when": "gitOpenRepositoryCount > 0"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "ai-changelog.generateCommit",
+        "key": "ctrl+shift+g c",
+        "mac": "cmd+shift+g c",
+        "when": "scmProvider == git"
+      },
+      {
+        "command": "ai-changelog.generateRelease",
+        "key": "ctrl+shift+g l",
+        "mac": "cmd+shift+g l"
+      },
+      {
+        "command": "ai-changelog.configure",
+        "key": "ctrl+shift+g s",
+        "mac": "cmd+shift+g s"
+      }
+    ],
+    "walkthroughs": [
+      {
+        "id": "ai-changelog-setup",
+        "title": "Get Started with AI Changelog Generator",
+        "description": "Set up your AI provider and start generating smart commit messages and changelogs",
+        "steps": [
+          {
+            "id": "configure-provider",
+            "title": "Configure AI Provider",
+            "description": "Choose and configure your preferred AI provider (OpenAI, Claude, Google, Azure, or local models like Ollama).\n[Open Settings View](command:workbench.view.extension.ai-changelog-sidebar)",
+            "media": {
+              "markdown": "resources/walkthrough/setup.md"
+            },
+            "completionEvents": [
+              "onView:ai-changelog-settings-view"
+            ]
+          },
+          {
+            "id": "generate-commit",
+            "title": "Generate Your First Commit Message",
+            "description": "Stage your changes in the Source Control view, then use the AI Changelog button to generate a conventional commit message.\n[Generate Commit](command:ai-changelog.generateCommit)",
+            "media": {
+              "markdown": "resources/walkthrough/commit.md"
+            },
+            "completionEvents": [
+              "onCommand:ai-changelog.generateCommit"
+            ]
+          },
+          {
+            "id": "customize-settings",
+            "title": "Customize Your Experience",
+            "description": "Adjust temperature, analysis mode, and conventional commit settings to match your workflow.\n[Configure Settings](command:ai-changelog.configure)",
+            "media": {
+              "markdown": "resources/walkthrough/customize.md"
+            },
+            "completionEvents": [
+              "onSettingChanged:aiChangelog.temperature",
+              "onSettingChanged:aiChangelog.analysisMode"
+            ]
+          },
+          {
+            "id": "generate-release",
+            "title": "Generate Release Notes",
+            "description": "Create professional release notes and changelogs from your commit history with semantic versioning support.\n[Generate Release](command:ai-changelog.generateRelease)",
+            "media": {
+              "markdown": "resources/walkthrough/release.md"
+            },
+            "completionEvents": [
+              "onCommand:ai-changelog.generateRelease"
+            ]
+          }
+        ]
+      }
+    ],
     "commands": [
       {
         "command": "ai-changelog.setup",
@@ -55,12 +212,14 @@
       {
         "command": "ai-changelog.generateCommit",
         "title": "AI Changelog: Generate Commit Message",
-        "icon": "$(git-commit)"
+        "icon": "$(git-commit)",
+        "enablement": "gitOpenRepositoryCount > 0"
       },
       {
         "command": "ai-changelog.generateRelease",
         "title": "AI Changelog: Generate Release",
-        "icon": "$(tag)"
+        "icon": "$(tag)",
+        "enablement": "gitOpenRepositoryCount > 0"
       },
       {
         "command": "ai-changelog.configure",
@@ -70,6 +229,11 @@
       {
         "command": "ai-changelog.detectEnv",
         "title": "AI Changelog: Detect Environment Variables"
+      },
+      {
+        "command": "ai-changelog.showEnvDiagnostics",
+        "title": "AI Changelog: Show Environment Diagnostics",
+        "icon": "$(info)"
       },
       {
         "command": "ai-changelog.testConnection",
@@ -98,6 +262,9 @@
             "azure",
             "google",
             "bedrock",
+            "huggingface",
+            "github-copilot",
+            "vertex",
             "ollama",
             "lmstudio"
           ],
@@ -106,7 +273,7 @@
         },
         "aiChangelog.model": {
           "type": "string",
-          "default": "gpt-4-turbo",
+          "default": "gpt-5.2-pro",
           "description": "Model ID to use (overrides provider default)"
         },
         "aiChangelog.temperature": {
@@ -121,14 +288,16 @@
           "enum": [
             "secrets",
             "env",
-            "settings"
+            "config",
+            "keychain"
           ],
           "default": "secrets",
-          "description": "Where to store API keys: 'secrets' (secure storage), 'env' (.env file), or 'settings' (settings.json - not recommended)",
+          "description": "Preferred storage destination for newly added API keys",
           "enumDescriptions": [
             "VS Code Secure Secret Storage (recommended)",
             "Environment file (.env.local in workspace)",
-            "VS Code settings.json (not secure, not recommended)"
+            "Encrypted config file (~/.config/ai-changelog/credentials.json)",
+            "OS-native keychain or credential vault"
           ]
         },
         "aiChangelog.envFilePath": {
@@ -136,15 +305,35 @@
           "default": ".env.local",
           "description": "Path to .env file (relative to workspace root)"
         },
-        "aiChangelog.autoDetectEnv": {
+        "aiChangelog.verboseLogging": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable verbose logging to output channel (disabled by default for cleaner output)"
+        },
+        "aiChangelog.statusBarIconOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show only icon in status bar (more concise)"
+        },
+        "aiChangelog.useSystemEnvironmentVariables": {
           "type": "boolean",
           "default": true,
-          "description": "Automatically detect and offer to use API keys from .env files"
+          "description": "Load API keys from system environment variables (process.env). Useful for CI/CD and server environments."
+        },
+        "aiChangelog.useGlobalEnvironmentFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Load API keys from global .env files in user home directory. Convenient for multi-workspace setups."
+        },
+        "aiChangelog.globalEnvFilePath": {
+          "type": "string",
+          "description": "Custom path to global .env file (e.g., ~/.config/ai-changelog/.env). Supports ~ for home directory. If not set, uses platform defaults."
         },
         "aiChangelog.setupCompleted": {
           "type": "boolean",
           "default": false,
-          "description": "Whether initial setup has been completed"
+          "scope": "application",
+          "description": "Whether initial setup has been completed (stored globally across all workspaces)"
         },
         "aiChangelog.analysisMode": {
           "type": "string",
@@ -163,7 +352,7 @@
             "json"
           ],
           "default": "markdown",
-          "description": "Output format for changelogs"
+          "description": "Output format passed to the core generator. The Release view always writes Markdown, because CHANGELOG.md merging is Markdown-specific."
         },
         "aiChangelog.includeAttribution": {
           "type": "boolean",
@@ -177,7 +366,7 @@
         },
         "aiChangelog.ollamaModel": {
           "type": "string",
-          "default": "llama3",
+          "default": "llama4:scout",
           "description": "Ollama model name"
         },
         "aiChangelog.azureEndpoint": {
@@ -187,11 +376,6 @@
         "aiChangelog.azureDeploymentName": {
           "type": "string",
           "description": "Azure OpenAI deployment name"
-        },
-        "aiChangelog.azureApiVersion": {
-          "type": "string",
-          "default": "2024-02-15-preview",
-          "description": "Azure OpenAI API version"
         },
         "aiChangelog.vertexProjectId": {
           "type": "string",
@@ -206,10 +390,6 @@
           "type": "string",
           "default": "http://localhost:1234",
           "description": "LM Studio API base URL"
-        },
-        "aiChangelog.openaiEndpoint": {
-          "type": "string",
-          "description": "Custom OpenAI API endpoint (optional, defaults to api.openai.com)"
         },
         "aiChangelog.conventionalCommits.enabled": {
           "type": "boolean",
@@ -242,42 +422,33 @@
       }
     }
   },
-  "scripts": {
-    "vscode:prepublish": "pnpm run package",
-    "compile": "pnpm run check-types && node esbuild.js",
-    "watch": "npm-run-all -p watch:*",
-    "watch:esbuild": "node esbuild.js --watch",
-    "watch:tsc": "tsc --noEmit --watch --project tsconfig.json",
-    "package": "pnpm run check-types && node esbuild.js --production",
-    "check-types": "tsc --noEmit",
-    "lint": "eslint src",
-    "pretest": "pnpm run compile",
-    "test": "vscode-test"
+  "activationEvents": [
+    "workspaceContains:.git"
+  ],
+  "icon": "icon.png",
+  "badges": [
+    {
+      "url": "https://img.shields.io/visual-studio-marketplace/v/entro314labs.ai-changelog-generator-extension",
+      "href": "https://marketplace.visualstudio.com/items?itemName=entro314labs.ai-changelog-generator-extension",
+      "description": "Version"
+    },
+    {
+      "url": "https://img.shields.io/visual-studio-marketplace/d/entro314labs.ai-changelog-generator-extension",
+      "href": "https://marketplace.visualstudio.com/items?itemName=entro314labs.ai-changelog-generator-extension",
+      "description": "Downloads"
+    },
+    {
+      "url": "https://img.shields.io/visual-studio-marketplace/r/entro314labs.ai-changelog-generator-extension",
+      "href": "https://marketplace.visualstudio.com/items?itemName=entro314labs.ai-changelog-generator-extension",
+      "description": "Rating"
+    }
+  ],
+  "galleryBanner": {
+    "color": "#1E1E1E",
+    "theme": "dark"
   },
-  "devDependencies": {
-    "@types/glob": "^9.0.0",
-    "@types/node": "25.0.5",
-    "@types/vscode": "^1.108.0",
-    "@typescript-eslint/eslint-plugin": "^8.52.0",
-    "@typescript-eslint/parser": "^8.52.0",
-    "@vscode/test-electron": "^2.5.2",
-    "@vscode/vsce": "^3.7.1",
-    "esbuild": "^0.27.2",
-    "eslint": "^9.39.2",
-    "glob": "^13.0.0",
-    "npm-run-all": "^4.1.5",
-    "typescript": "^5.9.3"
+  "engines": {
+    "vscode": "^1.90.0"
   },
-  "dependencies": {
-    "@entro314labs/ai-changelog-generator": "^3.8.6"
-  },
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/entro314-labs/ai-changelog-generator-vscode"
-  },
-  "bugs": {
-    "url": "https://github.com/entro314-labs/ai-changelog-generator-vscode/issues"
-  },
-  "homepage": "https://github.com/entro314-labs/ai-changelog-generator-vscode#readme",
-  "license": "MIT"
+  "packageManager": "pnpm@11.21.0"
 }
