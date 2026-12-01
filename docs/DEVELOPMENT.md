@@ -61,7 +61,7 @@ pnpm run watch
 
 ## Project Structure
 
-```
+```tree
 vscode-extension/
 ├── src/
 │   ├── extension.ts              # Main entry point

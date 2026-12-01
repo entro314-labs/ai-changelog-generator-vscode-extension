@@ -200,7 +200,7 @@ code --folder-uri vscode-remote://attached-container+...
 
 **Repository structure**:
 
-```
+```tree
 project/
 ├── .env.example          # Template (committed)
 ├── .env.local            # Actual keys (gitignored)

@@ -47,7 +47,7 @@
 
 ## 🏗️ Architecture Overview
 
-```
+```tree
 VS Code Extension (Standalone Repo)
 │
 ├── Uses npm package: @entro314labs/ai-changelog-generator
@@ -67,7 +67,7 @@ VS Code Extension (Standalone Repo)
 
 ## 📦 Package Structure
 
-```
+```tree
 vscode-extension/
 ├── src/
 │   ├── extension.ts                    ✅ Entry point
