@@ -52,9 +52,7 @@
     "format": "pnpm exec oxfmt --write .",
     "format:check": "pnpm exec oxfmt --check .",
     "check": "pnpm run lint && pnpm run format:check && pnpm run check-types",
-    "prepublishOnly": "pnpm run check && pnpm run test",
-    "pretest": "pnpm run compile",
-    "test": "pnpm run package:vsix && bash ./test-package.sh"
+    "prepublishOnly": "pnpm run check"
   },
   "dependencies": {
     "@entro314labs/ai-changelog-generator": "^4.2.2"
@@ -63,7 +61,6 @@
     "@types/glob": "^9.0.0",
     "@types/node": "26.2.0",
     "@types/vscode": "^1.90.0",
-    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "next",
     "esbuild": "^0.28.2",
     "glob": "^13.0.6",

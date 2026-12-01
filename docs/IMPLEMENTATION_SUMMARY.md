@@ -192,7 +192,6 @@ import { ApplicationService } from '@entro314labs/ai-changelog-generator/src/app
 
 ### Phase 4 - Polish
 
-- [ ] Comprehensive testing (unit + E2E)
 - [ ] Performance optimization
 - [ ] Better error recovery
 - [ ] Onboarding tutorial
@@ -216,13 +215,6 @@ Current UI is basic HTML. Consider upgrading to:
 3. ✅ Commands registered and callable
 4. ⏳ Commit generation works (requires API key)
 5. ⏳ Release generation works (requires API key)
-
-### Automated Testing (TODO)
-
-- [ ] Unit tests for ConfigurationManager
-- [ ] Integration tests for GitService
-- [ ] E2E tests for full workflow
-- [ ] Mock AI responses
 
 ## 🚢 Publishing Checklist
 

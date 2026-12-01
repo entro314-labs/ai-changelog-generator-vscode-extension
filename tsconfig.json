@@ -15,5 +15,5 @@
     "esModuleInterop": true,
     "types": ["node", "vscode"]
   },
-  "exclude": ["node_modules", ".vscode-test", "out", "esbuild.ts"]
+  "exclude": ["node_modules", "out", "esbuild.ts"]
 }

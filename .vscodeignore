@@ -2,16 +2,9 @@
 
 # Parent directory files
 ../**
-**/vitest.config.js
-
-# Build artifacts
-.vscode-test/**
-.vscode-test-web/**
-out/test/**
 
 # Development files
 .vscode/**
-.vscode-test/**
 src/**
 tsconfig.json
 setup.sh
@@ -50,12 +43,6 @@ npm-debug.log*
 # OS files
 .DS_Store
 Thumbs.db
-
-# Testing
-**/*.test.ts
-**/*.test.js
-test/**
-coverage/**
 
 # Config files
 .eslintrc*
